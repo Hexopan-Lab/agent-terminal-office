@@ -181,6 +181,10 @@ The projects that used the most this week, split by model, and the heaviest indi
 The burn rate uses the last hour (session) or last 24 hours (weekly) once enough
 readings exist, and the window average before that.
 
+## Sponsor
+
+If these tools are useful to you, you can [sponsor their development](https://github.com/sponsors/abedinia).
+
 ## Install
 
     git clone https://github.com/Hexopan-Lab/claude-usage.git
