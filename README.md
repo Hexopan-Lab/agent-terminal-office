@@ -1,133 +1,125 @@
 # claude-usage
 
-Two terminal tools for Claude Code, each one Python file:
+Two terminal tools for Claude Code, drawn in pixels, each one Python file:
 
-- **`claude-bots`** shows every running session and subagent as an animated bot, so you can see what each one is doing right now.
-- **`claude-usage`** is a dashboard for your plan: how much of the 5-hour and weekly limits you have used, how fast you are burning them, and where the tokens went.
+- **`claude-bots`** is an office where every running session and subagent is a little person at work, so you can see who is doing what, in which project, and how hard.
+- **`claude-usage`** is a dashboard for your plan: how full your 5-hour and weekly limits are, how fast you are burning them, and where the tokens went.
 
 ![claude-bots office view, animated](docs/bots-office.gif)
+
+![claude-usage overview, animated](docs/overview.gif)
 
 Try both without logging in:
 
     git clone https://github.com/Hexopan-Lab/claude-usage.git
     cd claude-usage
-    ./claude-bots --demo     # press 1-6 to change view
-    ./claude-usage --demo    # press 1-5 to change view
+    ./claude-bots --demo     # press 1-4 to change view
+    ./claude-usage --demo    # press 1-4 to change view
 
-*Every picture here uses made-up data from `--demo`.*
+## Screenshots
 
-| | |
+*Every picture here uses made-up data from `--demo`. Click one to read about it.*
+
+| claude-bots | claude-usage |
 |---|---|
-| [![Jump](docs/bots-jump.png)](#6-jump) | [![Map](docs/bots.png)](#1-map) |
-| [![Overview](docs/overview.png)](#1-overview) | [![Limits](docs/limits.png)](#2-limits) |
+| **Office**: a room per session<br>[![Office](docs/bots-office.png)](#1-office) | **Overview**: a tank per limit<br>[![Overview](docs/overview.png)](#1-overview) |
+| **Map**: who started whom<br>[![Map](docs/bots.png)](#2-map) | **Models**: who wrote the most<br>[![Models](docs/models.png)](#2-models) |
+| **Feed**: every tool call, live<br>[![Feed](docs/bots-feed.png)](#3-feed) | **Activity**: your day as a skyline<br>[![Activity](docs/activity.png)](#3-activity) |
+| **Stats**: a podium and prizes<br>[![Stats](docs/bots-stats.png)](#4-stats) | **Projects**: a building per project<br>[![Projects](docs/projects.png)](#4-projects) |
 
 ## claude-bots: what is running right now
 
-Each Claude Code session on this machine becomes a bot. Its subagents (and theirs) and the commands it started are shown with it. A bot acts out what its agent is doing at that moment and says what is on its mind.
+Each Claude Code session on this machine becomes a little person. Its subagents (and theirs) and the commands it started are shown with it. Everybody acts out what their agent is doing at that moment and says what is on their mind.
 
 | Key | View | What it shows |
 |---|---|---|
-| `1` | [Map](#1-map) | Each session in a frame with its subagents as a tree, its latest tool calls and its activity |
-| `2` | [Office](#2-office) | Every bot at its desk with a speech bubble; subagents pace the floor, sleepers are tucked in |
-| `3` | [Feed](#3-feed) | Every tool call from every session and subagent as it happens |
-| `4` | [Board](#4-board) | Sessions and subagents as cards in four columns: working, needs you, sleeping, finished |
-| `5` | [Stats](#5-stats) | Messages, context size and tool mix per session, and a few awards |
-| `6` | [Jump](#6-jump) | Each session as a big round face that jumps while it works |
+| `1` | [Office](#1-office) | A room per session with its project folder on the sign: little people at work, a brick for every tool call, sleepers in the break room |
+| `2` | [Map](#2-map) | Each session with its subagents and commands as a tree, a portrait of each, and its latest tool calls |
+| `3` | [Feed](#3-feed) | A timeline of who did what, then every tool call as it happens |
+| `4` | [Stats](#4-stats) | A podium of the busiest sessions, a few prizes, and messages, context and tools per session |
 
-Keys: `1`-`6` view, `←`/`→`/`tab` cycle, `a` show all finished subagents, `r` rescan, `q` quit.
+Keys: `1`-`4` view, `←`/`→`/`tab` cycle, `a` show all finished subagents, `r` rescan, `q` quit.
 
-    claude-bots                # live, opens on the map
-    claude-bots --view office  # open on a view (name or 1-6)
+    claude-bots                # live, opens on the office
+    claude-bots --view map     # open on a view (name or 1-4)
     claude-bots --once         # print one view and exit
     claude-bots --demo         # made-up bots stepping through a scripted task
     claude-bots -i 5           # scan every 5 s (default 2)
 
-### 1 Map
+### 1 Office
 
-![Map view, animated](docs/bots-map.gif)
+Each session is a room with its project folder on the sign. The session sits at the desk; its subagents wear hard hats and work beside it, each named underneath with what it is doing and for how long. Everyone keeps the same hair, skin and shirt from one run to the next.
 
-Each session sits in its own frame. The top border carries its name, state and model, a bar chart of the last 8 minutes of transcript activity, and the size of its context. A highlight runs along the border while the session works, and the border pulses amber when it needs you.
+**What they are making is real.** Every tool call in the last 8 minutes is a brick in that worker's wall, in the colour of the tool, so a tall wall means a busy agent (a wall holds the latest 18 bricks, or 10 for a subagent). The line at the bottom of the room has the activity bars, the number of tool calls by the session and its subagents (up to 40 counted for each), the context size and running commands.
 
-Under each session, a trail shows its latest tool calls, oldest fading out and repeats folded, ending in what is happening now. Below that is whatever is going through the bot's head:
-
-    ▤ Read ▸ ◎ Grep ▸ ✎ Edit ▸ ❯ Bash ×2 ▸ ⠹ thinking
-    ° please pass please pass
-
-What a working bot does depends on what its agent is doing:
-
-| Glyph | The agent is | The bot |
+| The agent is | A subagent | The session |
 |---|---|---|
-| `✦` | Thinking: the model is generating | Stands still, eyes up, thought bubbles rising |
-| `▤` `◎` | Reading a file, or searching | Eyes sweep left and right, the page in its hand |
-| `✎` `❯` `◍` | Editing, running a command, on the web | Dances, waving the glyph |
-| `⇣` | Delegating to a subagent | Dances; a dot runs along the branch to each working subagent |
-| `◆` | Calling any other tool | Dances |
+| Thinking | Hand on chin, thoughts rising | The same |
+| Reading | Holds up a page | The same |
+| Searching | Paces with a magnifying glass | Types |
+| Editing | Hammers at its wall | Types |
+| Running a command | Runs about with a brick overhead | Types |
+| On the web | Spins a globe | Types |
+| Delegating | Shouts through a megaphone | The same |
+| Waiting for you | | Jumps and waves, and the sign pulses amber |
+| Finished | Cheers under confetti | |
 
-The other states:
-
-| Bot | State |
-|---|---|
-| Amber, wide eyes, waving both arms, `?` `!` | Needs you, for example a permission prompt |
-| Blue, eyes shut, `z Z` | Sleeping: the session is open and idle |
-| Green, `[^‿^]✔` | Subagent finished (hidden after 10 minutes) |
-| Amber, `[x~x]` | Stalled: an unfinished subagent with no output for 30 minutes |
-| Spinner line | A process started by the session or any of its subagents |
-
-Idle sessions with nothing under them sleep side by side at the bottom. In a short window, bots shrink to one line each, sleepers first:
-
-![Map view in a short window](docs/bots-compact.png)
-
-### 2 Office
-
-Every session at its desk. The laptop shows the tool in use, subagents walk up and down beside the desk, and idle bots sleep under a blanket. The bubble changes every few seconds: "please pass please pass" during a command, "hellooo? human?" while waiting for you.
+Idle sessions sleep in the break room. Rooms of the same project sit together. In a short window the ceilings get lower, then the rooms that do not fit become lines below the others; subagents that do not fit are listed at the bottom of the room. It looks best in a terminal with 24-bit colour, at least 96 columns wide.
 
 ![Office view](docs/bots-office.png)
 
+### 2 Map
+
+![Map view, animated](docs/bots-map.gif)
+
+The details behind the office. Each session has a portrait acting out what it is doing, with its model, how long it has been up, a bar chart of the last 8 minutes and the size of its context. Below its title are the current action and a trail of its latest tool calls, oldest fading out and repeats folded:
+
+    ▤ Read ▸ ◎ Grep ▸ ✎ Edit ▸ ❯ Bash ×2 ▸ ⠹ thinking
+
+Subagents hang under whoever started them, with the commands the session is running. A dot travels along the branch to each one that is working.
+
+| Glyph | The agent is |
+|---|---|
+| `✦` `¶` | Thinking, or replying |
+| `▤` `◎` | Reading a file, or searching |
+| `✎` `❯` `◍` | Editing, running a command, on the web |
+| `⇣` | Delegating to a subagent |
+| `◆` | Calling any other tool |
+
+Finished subagents are hidden after 10 minutes (`a` shows them). One that has not finished but has been silent for 30 minutes is marked stalled. In a short window everybody shrinks to one line, sleepers first. Sessions have round faces and subagents square ones:
+
+![Map view in a short window](docs/bots-compact.png)
+
 ### 3 Feed
 
-Every tool call from every session and subagent in time order, newest at the bottom, with who made it.
+On top, a lane per worker for the last 8 minutes, with a block in the colour of the tool wherever it made a call. Below, every tool call from every session and subagent in time order, newest at the bottom.
 
 ![Feed view](docs/bots-feed.png)
 
-### 4 Board
+### 4 Stats
 
-Sessions and subagents as cards, sorted into working, needs you, sleeping and finished. The four columns sit side by side in a window at least 110 columns wide, and two by two below that.
-
-![Board view](docs/bots-board.png)
-
-### 5 Stats
-
-Messages in the last 8 minutes, context size and the mix of tools per session, then awards such as busiest bee, biggest brain and sleepyhead. Counts cover the recent end of each transcript (about the last 500 KB), not the whole session.
+Up to three of the busiest sessions on a podium, prizes such as biggest brain and sleepyhead, then messages in the last 8 minutes, context size and the mix of tools per session. Counts cover the recent end of each transcript (about the last 500 KB), not the whole session. The podium needs a window at least 84 columns wide and tall enough; otherwise you get the prizes as a list.
 
 ![Stats view](docs/bots-stats.png)
 
-### 6 Jump
-
-Round faces drawn in braille dots. A working face bounces and squashes as it lands, with its tool circling it. One that needs you does two small hops and stares. An idle one breathes with its eyes shut. Subagents are the small faces beside it. Your terminal font needs braille characters.
-
-![Jump view, animated](docs/bots-jump.gif)
-
 ## claude-usage: your limits and where the tokens went
-
-![Overview with sample data](docs/overview.png)
 
 - **Pace and projection:** burn rate, when you would hit the limit, and where you land at reset.
 - **Local breakdowns:** tokens per model, per project and per hour, from this machine's Claude Code logs.
 
 | Key | View | What it shows |
 |---|---|---|
-| `1` | [Overview](#1-overview) | Every limit with its reset countdown and pace, today's numbers, 24-hour activity, where the week went |
-| `2` | [Limits](#2-limits) | Each limit in detail: burn rate, projection, usage trend, model allowances, extra credits |
-| `3` | [Models](#3-models) | Tokens per model for the current session and week, with cache hit rates |
-| `4` | [Activity](#4-activity) | 24-hour chart, last 7 days by model, and an hour-of-day heatmap |
-| `5` | [Projects](#5-projects) | Which projects and sessions used the most this week |
+| `1` | [Overview](#1-overview) | Every limit as a tank filling up, with its reset countdown, pace and burn rate; today's numbers, 24-hour activity, where the week went |
+| `2` | [Models](#2-models) | Who wrote the most this week, and tokens per model for the session and week, with cache hit rates |
+| `3` | [Activity](#3-activity) | The last 24 hours as a skyline, last 7 days by model, and an hour-of-day heatmap |
+| `4` | [Projects](#4-projects) | A town with a building per project, and the projects and sessions that used the most this week |
 
-Keys: `1`-`5` view, `←`/`→`/`tab` cycle, `r` refresh now, `q` quit. Sections that do not fit the window are hidden, so make it taller to see more.
+Keys: `1`-`4` view, `←`/`→`/`tab` cycle, `r` refresh now, `q` quit. Sections that do not fit the window are hidden, so make it taller to see more.
 
     claude-usage                  # live view
-    claude-usage --view limits    # open on a view (name or 1-5)
+    claude-usage --view models    # open on a view (name or 1-4)
     claude-usage --once           # print one view and exit
-    claude-usage --once --all     # print all five views
+    claude-usage --once --all     # print all four views
     claude-usage --compact        # overview with only the limit bars
     claude-usage -i 120           # poll every 120 s (default 60, minimum 30)
     claude-usage --demo           # sample data, no login needed
@@ -135,37 +127,33 @@ Keys: `1`-`5` view, `←`/`→`/`tab` cycle, `r` refresh now, `q` quit. Sections
 
 ### 1 Overview
 
-Every limit with its reset countdown and pace, today's numbers, the last 24 hours, and where the week's usage went.
+Every limit is a tank. The water is what you have used, and the dashed line is how much of the window's time has passed, so water below the line means you are under pace. It turns from blue to amber, orange and red as it fills, and the swimmer gets less relaxed about it. Under each tank are the exact numbers: used and left, time to the reset, pace, projection, burn rate and the trend since the window started.
 
 ![Overview](docs/overview.png)
 
-### 2 Limits
+With `--compact`, in a window too small for the tanks, or without colour, the limits are plain bars.
 
-Each limit in detail: percent used and left, burn rate, projection at reset, and the usage trend since the window started.
+### 2 Models
 
-![Limits view](docs/limits.png)
-
-### 3 Models
-
-Tokens per model for the current 5-hour session and the week, with input, cache writes and reads, and cache hit rate.
+The models of the week, each standing on what it wrote. Below, tokens per model for the week and the current 5-hour session, with input, cache writes and reads, and cache hit rate.
 
 ![Models view](docs/models.png)
 
-### 4 Activity
+### 3 Activity
 
-Output tokens over the last 24 hours, the last 7 days split by model, and a heatmap of the hours you work.
+Output tokens over the last 24 hours under the sky each hour had, the last 7 days split by model, and a heatmap of the hours you work.
 
 ![Activity view](docs/activity.png)
 
-### 5 Projects
+### 4 Projects
 
-The projects that used the most this week, split by model, and the heaviest individual sessions.
+A building per project: taller for more output, with floors in the colours of the models that wrote it. Somebody waves outside if the project was active in the last 30 minutes. Below are the projects and the heaviest individual sessions in numbers.
 
 ![Projects view](docs/projects.png)
 
 ### Reading the limits
 
-`┃` marks how much of the window's time has passed.
+The dashed line across a tank (`┃` on a plain bar) marks how much of the window's time has passed.
 
 | Line | Meaning |
 |---|---|

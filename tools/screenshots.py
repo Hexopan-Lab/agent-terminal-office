@@ -66,20 +66,18 @@ def shot(name, draw, title="claude-usage"):
     capture(ROOT / "docs" / name, draw, title)
 
 
-def film(name, view, seconds=3.0, rate=12):
-    """An animated GIF of one claude-bots view; the demo task moves on a step each second."""
+def film(name, draw, title, seconds=3.0, rate=12):
+    """An animated GIF of what draw(console, t) returns."""
     if not shutil.which("ffmpeg"):
         print(f"ffmpeg not found: skipping {name}")
         return
     with tempfile.TemporaryDirectory() as tmp:
         for index in range(int(seconds * rate)):
             t = index / rate
-            capture(Path(tmp) / f"{index:03d}.png", lambda console: bots.Group(
-                bots.render(bots.demo(7 + int(t)), t, console.width, view=view, tabs=True),
-                bots.Text(" ")), "claude-bots", scale=1)
+            capture(Path(tmp) / f"{index:03d}.png", lambda console: draw(console, t), title, scale=1)
         subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-framerate", str(rate),
                         "-i", f"{tmp}/%03d.png", "-filter_complex",
-                        "[0:v]split[a][b];[a]palettegen=max_colors=64[p];[b][p]paletteuse=dither=none",
+                        "[0:v]split[a][b];[a]palettegen=max_colors=160[p];[b][p]paletteuse=dither=none",
                         str(ROOT / "docs" / name)], check=True, timeout=120)
 
 
@@ -95,9 +93,17 @@ for view in bots.VIEWS:
         bots.render(bots.demo(7), 0.35, console.width, view=view, tabs=True), bots.Text(" ")),
          title="claude-bots")
 shot("bots-compact.png", lambda console: bots.Group(
-    bots.render(bots.demo(7), 0.35, console.width, 18), bots.Text(" ")), title="claude-bots")
+    bots.render(bots.demo(7), 0.35, console.width, 18, view="map"), bots.Text(" ")), title="claude-bots")
 
 # Animations: slow to build (one browser launch per frame), skipped with --stills.
 if "--stills" not in sys.argv:
-    for view in ("office", "jump", "map"):
-        film(f"bots-{view}.gif", view)
+    for view in ("office", "map"):               # the demo task moves on a step each second
+        film(f"bots-{view}.gif", lambda console, t: bots.Group(
+            bots.render(bots.demo(7 + int(t)), t, console.width, view=view, tabs=True),
+            bots.Text(" ")), "claude-bots")
+
+    def overview(console, t):
+        dashboard.view, dashboard.t = "overview", t
+        return dashboard.render(console, tabs=True)
+
+    film("overview.gif", overview, "claude-usage")
