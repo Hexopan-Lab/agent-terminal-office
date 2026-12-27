@@ -1,10 +1,8 @@
 """Readers for the coding agents other than Claude Code: Codex, Antigravity, Grok, OpenCode.
 
-claude-bots uses sessions() for what is running now; claude-usage uses records() and
-limits() for tokens and plan limits. Everything is read from the files each agent keeps
-for itself, which are undocumented and may change with an update. Login files are never
-opened. The one thing that leaves this machine is Antigravity's own "agy usage" command,
-which limits() runs to ask for its quota.
+agent-office calls sessions() for what is running now. Everything is read from the files
+each agent keeps for itself, which are undocumented and may change with an update. Login
+files are never opened and nothing leaves this machine.
 """
 
 import json
@@ -14,8 +12,7 @@ import sqlite3
 import subprocess
 import sys
 import time
-from collections import namedtuple
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
@@ -52,13 +49,14 @@ TOOL_KINDS = {
 }
 SHORT = {"run_terminal_command": "terminal", "spawn_subagent": "subagent",
          "invoke_subagent": "subagent"}
+# Tools that need a moment at most, or run a command that shows up as a process. Started
+# but not finished with no process to show for it, they are waiting for permission.
+PROMPT = ("run", "edit", "read", "search")
+PATIENT = ("exec", "execute", "write_stdin", "manage_task", "search_tool")   # these may just take long
 ASKING = ("ask_question", "question", "request_user_input", "ask_user_question")
 DETAILS = ("description", "toolSummary", "cmd", "command", "CommandLine", "path", "Path",
            "file_path", "target_file", "pattern", "query", "Query", "url", "Url", "Role",
            "task_name", "ToolName")
-
-Record = namedtuple("Record", "when model input output cache_write cache_read project session")
-
 
 # ── small helpers ───────────────────────────────────────────────────────────
 
@@ -152,9 +150,9 @@ class Story:
 
     def __init__(self):
         self.title = self.model = self.action = self.cwd = ""
-        self.phase = self.context = self.last = None
+        self.phase = self.context = self.last = self.began = self.pending = None
         self.done, self.asking = True, False
-        self.steps, self.beats, self.events, self.mix = [], [], [], {}
+        self.beats, self.events = [], []
         self.spawned = {}
 
     def beat(self, when):
@@ -163,7 +161,9 @@ class Story:
             self.last = when
 
     def turn(self, phase, done=False):
-        self.phase, self.done, self.asking = phase, done, False
+        if self.done and not done:
+            self.began = self.last
+        self.phase, self.done, self.asking, self.pending = phase, done, False, None
 
     def call(self, name, args, when, what=None):
         name = clean(name, 60) or "tool"
@@ -172,21 +172,18 @@ class Story:
             what = next((args[key] for key in DETAILS if args.get(key)), "")
         if isinstance(what, list):
             what = " ".join(map(str, what))
-        name = SHORT.get(name, name.rsplit("__", 1)[-1])[:16]
+        full, name = name, SHORT.get(name, name.rsplit("__", 1)[-1])[:16]
         self.turn(kind)
         self.asking = name in ASKING
+        self.pending = when if kind in PROMPT and full not in PATIENT else None
         self.action = clean(f"{name}: {what}" if what else name)
-        if self.steps and self.steps[-1][0] == name:
-            self.steps[-1][1] += 1
-        else:
-            self.steps.append([name, 1, kind])
-        self.mix[kind] = self.mix.get(kind, 0) + 1
         self.events.append((when or time.time(), name, clean(what, 120), kind))
 
     def node(self):
         return {"model": self.model, "action": self.action, "phase": self.phase,
-                "steps": self.steps[-5:], "beats": self.beats[-600:], "events": self.events[-40:],
-                "mix": self.mix, "context": self.context}
+                "beats": self.beats[-600:], "events": self.events[-40:],
+                "context": self.context,
+                "pending": None if self.done else self.pending, "last": self.last}
 
 
 def tail_story(path, tell, enough):
@@ -290,7 +287,8 @@ def make_session(vendor, ident, story, now, pid=None, title="", cwd="", started=
     if status == "waiting" and not node["action"]:
         node["action"] = "waiting for you"
     return {**node, "vendor": vendor, "name": f"{vendor}-{clean(ident)[-4:]}", "id": ident,
-            "status": status, "since": max(0, now - last) if last else None,
+            "status": status, "quiet": max(0, now - last) if last else None,
+            "since": max(0, now - ((story.began if status == "busy" else None) or last)) if last else None,
             "up": up if up is not None else now - started if started else None,
             "cwd": clean(cwd or story.cwd), "title": clean(title or story.title),
             "agents": list(agents), "pid": pid}
@@ -360,7 +358,7 @@ def codex_tell(story, entry):
         codex_call(story, item, when)
     elif str(kind).endswith("_output"):
         story.beat(when)
-        story.phase, story.asking = "think", False
+        story.phase, story.asking, story.pending = "think", False, None
 
 
 def codex_story(path):
@@ -445,67 +443,6 @@ def codex_sessions(table, now):
             "codex", head["id"], codex_story(path), now, pid, titles.get(head["id"], ""),
             head.get("cwd"), seconds(head.get("timestamp")), crew(head["id"], {head["id"]})))
     return found
-
-
-def codex_usage(path):
-    """Token records of one rollout, by the reply they belong to."""
-    head, records, totals = codex_head(path), {}, {}
-    project = Path(head.get("cwd") or "").name or "unknown"
-    session, model = head.get("id") or path.stem, "codex"
-    for entry in json_lines(path):
-        item = entry.get("payload") or {}
-        if not isinstance(item, dict):
-            continue
-        if entry.get("type") == "turn_context":
-            model = clean(item.get("model"), 60) or model
-        exact = entry.get("type") == "token_usage_record"
-        if not exact and item.get("type") != "token_count":
-            continue
-        usage = as_dict(item.get("usage")) if exact else as_dict(
-            as_dict(item.get("info")).get("last_token_usage"))
-        when = seconds(entry.get("timestamp"))
-        if not usage or not when:
-            continue
-        cached_in, fresh = count(usage.get("cached_input_tokens")), count(usage.get("cache_write_input_tokens"))
-        record = Record(datetime.fromtimestamp(when, timezone.utc),
-                        clean(item.get("model"), 60) or model,
-                        max(0, count(usage.get("input_tokens")) - cached_in - fresh),
-                        count(usage.get("output_tokens")), fresh, cached_in, project, session)
-        if exact:
-            records[item.get("response_id") or (session, when)] = record
-        else:                                        # repeated whenever the limits change
-            total = as_dict(as_dict(item.get("info")).get("total_token_usage")).get("total_tokens")
-            totals.setdefault((session, total or when), record)
-    return records or totals                         # older versions only have the second kind
-
-
-def codex_limits():
-    """The limits Codex was told with its latest reply here: (windows, plan, as of)."""
-    newest = sorted(codex_rollouts(time.time() - 35 * 86400), key=lambda p: -p.stat().st_mtime)
-    for path in newest[:12]:
-        def latest():
-            found = None
-            for entry in json_lines(path, TAIL):
-                item = entry.get("payload")
-                if isinstance(item, dict) and item.get("type") == "token_count" and item.get("rate_limits"):
-                    found = (seconds(entry.get("timestamp")), item["rate_limits"])
-            return found
-        found = cached(("limits", path), [path], latest)
-        if not found:
-            continue
-        windows = []
-        for key in ("primary", "secondary"):
-            item = found[1].get(key) or {}
-            minutes, resets = count(item.get("window_minutes")), count(item.get("resets_at"))
-            if not minutes or not resets:
-                continue
-            windows.append(window(f"codex:{key}:{minutes}", span_title(minutes),
-                                  float(item.get("used_percent") or 0),
-                                  datetime.fromtimestamp(resets, timezone.utc),
-                                  timedelta(minutes=minutes), quiet=True))
-        if windows:
-            return windows, clean(found[1].get("plan_type"), 20).title(), found[0]
-    return [], "", None
 
 
 # ── Antigravity ─────────────────────────────────────────────────────────────
@@ -627,50 +564,6 @@ def agy_sessions(table, now):
     return found
 
 
-def agy_usage(path):
-    ident, records = path.parents[2].name, {}
-    about = agy_summaries().get(ident) or {}
-    if about.get("parent"):                          # a subagent works in its parent's project
-        about = {**(agy_summaries().get(about["parent"]) or {}), "own": about.get("cwd")}
-    project = Path(about.get("own") or about.get("cwd") or "").name or "unknown"
-    for entry in json_lines(path):
-        when = seconds(entry.get("created_at"))
-        if entry.get("type") != "PLANNER_RESPONSE" or not entry.get("model") or not when:
-            continue
-        records[entry.get("response_id") or (ident, entry.get("step_index"))] = Record(
-            datetime.fromtimestamp(when, timezone.utc), clean(entry["model"], 60),
-            count(entry.get("input_tokens")), count(entry.get("output_tokens")), 0,
-            count(entry.get("cache_read_tokens")), project, ident)
-    return records
-
-
-def agy_limits():
-    """Quota as "agy usage" reports it. That command asks Google, with Antigravity's own login."""
-    try:
-        done = subprocess.run(["agy", "--log-file", os.devnull, "usage", "--json"],
-                              capture_output=True, text=True, timeout=45, stdin=subprocess.DEVNULL)
-        data = json.loads(done.stdout)["command"]["data"]
-    except FileNotFoundError:
-        raise LookupError("The agy command was not found.")
-    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
-        raise LookupError("agy usage gave no quota. Is Antigravity signed in?")
-    windows = []
-    for group in data.get("groups") or []:
-        name = clean(group.get("name"), 40)
-        name = re.sub(r"\s+models?$", "", name, flags=re.I).replace(" and ", "/")
-        for bucket in group.get("buckets") or []:
-            left = bucket.get("remaining_fraction")
-            minutes = {"5h": 300, "weekly": 10080}.get(bucket.get("window"))
-            if not isinstance(left, (int, float)) or not minutes:
-                continue
-            resets = seconds(bucket.get("reset_time")) if bucket.get("reset_time") else None
-            windows.append(window(
-                f"agy:{bucket.get('id')}", f"{name} · {'5-hour' if minutes == 300 else 'weekly'}",
-                (1 - left) * 100, datetime.fromtimestamp(resets, timezone.utc) if resets else None,
-                timedelta(minutes=minutes)))
-    return windows, "", time.time()
-
-
 # ── Grok ────────────────────────────────────────────────────────────────────
 
 def grok_tell(story, entry):
@@ -760,24 +653,6 @@ def grok_sessions(table, now):
     return found
 
 
-def grok_usage(path):
-    data, records = read_json(path), {}
-    about = as_dict(read_json(path.parent / "summary.json").get("info"))
-    project = Path(about.get("cwd") or unquote(path.parent.parent.name)).name or "unknown"
-    ident = data.get("sessionId") or path.parent.name
-    for turn in data.get("turns") or []:
-        when = seconds(turn.get("endedAt"))
-        if not when:
-            continue
-        for model, usage in as_dict(turn.get("modelUsage")).items():
-            read, wrote = count(usage.get("cachedReadTokens")), count(usage.get("cacheCreationTokens"))
-            records[ident, turn.get("turnNumber"), when, model] = Record(
-                datetime.fromtimestamp(when, timezone.utc), clean(model, 60),
-                max(0, count(usage.get("inputTokens")) - read - wrote),
-                count(usage.get("outputTokens")), wrote, read, project, ident)
-    return records
-
-
 # ── OpenCode ────────────────────────────────────────────────────────────────
 
 def opencode_files():
@@ -811,7 +686,7 @@ def opencode_story(path, ident, busy):
             as_dict(used.get("cache")).get("read")) or None
     story.done = not busy
     if not busy:
-        story.phase, story.asking = None, False
+        story.phase, story.asking, story.pending = None, False, None
     return story
 
 
@@ -857,41 +732,12 @@ def opencode_sessions(table, now):
     return found
 
 
-def opencode_records(since):
-    path, paths = opencode_files()
+# ── what agent-office calls ─────────────────────────────────────────────────
 
-    def make():
-        records = {}
-        for ident, session, folder, when, data in query(
-                path, "select m.id, m.session_id, s.directory, m.time_created, json_object("
-                      "'model', json_extract(m.data, '$.model.id'), "
-                      "'tokens', json_extract(m.data, '$.tokens')) "
-                      "from session_message m join session_v2 s on s.id = m.session_id "
-                      "where m.type = 'assistant' and m.time_created >= ?", (since * 1000,)):
-            data = as_dict(data)
-            used = as_dict(data.get("tokens"))
-            store = as_dict(used.get("cache"))
-            if not used or not data.get("model"):
-                continue
-            records[ident] = Record(
-                datetime.fromtimestamp(when / 1000, timezone.utc), clean(data["model"], 60),
-                count(used.get("input")), count(used.get("output")) + count(used.get("reasoning")),
-                count(store.get("write")), count(store.get("read")),
-                Path(folder or "").name or "unknown", session)
-        return records
-    return cached("opencode records", paths, make)
-
-
-# ── what the two tools call ─────────────────────────────────────────────────
-
-def chosen(program, wanted=None):
-    """The agents to show: those asked for, else by the name the tool was started with.
-    codex-bots shows Codex, agent-bots everything installed, claude-bots Claude Code."""
-    names = (wanted or os.path.basename(program).split("-")[0]).lower().split(",")
-    names = [{"antigravity": "agy", "agent": "all", "agents": "all"}.get(n.strip(), n.strip())
-             for n in names]
-    if not wanted and names[0] not in ("all", *LABELS):
-        names = ["claude"]
+def chosen(wanted="all"):
+    """The agents to show, from names separated by commas; all means those installed."""
+    names = [{"antigravity": "agy"}.get(name.strip(), name.strip())
+             for name in wanted.lower().split(",")]
     if "all" in names:
         return ("claude", *filter(installed, OTHERS))
     unknown = [name for name in names if name not in LABELS]
@@ -900,20 +746,9 @@ def chosen(program, wanted=None):
     return tuple(dict.fromkeys(names))
 
 
-def heading_of(who, tool):
-    """CODEX BOTS, or AGENT BOTS for several at once."""
-    name = "agent" if len(who) != 1 else "claude" if who == ("claude",) else LABELS[who[0]]
-    return f"{name} {tool}".upper()
-
-
 SESSIONS = {"codex": codex_sessions, "agy": agy_sessions, "grok": grok_sessions,
             "opencode": opencode_sessions}
 FOLDERS = {"codex": CODEX_DIR, "agy": AGY_DIR, "grok": GROK_DIR, "opencode": OPENCODE_DIR}
-LOGS = {"codex": (codex_usage, "sessions/**/rollout-*.jsonl"),
-        "agy": (agy_usage, "brain/*/.system_generated/logs/transcript.jsonl"),
-        "grok": (grok_usage, "sessions/*/*/usage.json")}
-
-
 def installed(vendor):
     return FOLDERS[vendor].is_dir()
 
@@ -929,39 +764,3 @@ def sessions(who, table, now):
             failed.append(clean(f"{LABELS[vendor]}: {type(error).__name__}: {error}", 120))
     return found, failed
 
-
-def records(vendor, since):
-    """Token use per reply (per turn for Grok) since a time in seconds."""
-    if vendor == "opencode":
-        return list(opencode_records(since // 3600 * 3600).values())
-    read, pattern = LOGS[vendor]
-    merged = {}
-    for path in FOLDERS[vendor].glob(pattern):
-        try:
-            if path.stat().st_mtime < since:
-                continue
-            merged.update(cached(("usage", path), [path], lambda: read(path)))
-        except (OSError, AttributeError, KeyError, TypeError, ValueError):
-            continue
-    return list(merged.values())
-
-
-def span_title(minutes):
-    return {300: "5-hour session", 10080: "Weekly"}.get(
-        minutes, f"{minutes // 1440}-day limit" if minutes >= 1440 else f"{minutes // 60}-hour limit")
-
-
-def window(key, title, percent, resets, length, quiet=False):
-    """A plan limit, laid out like the ones of Claude. Quiet: no fresher number can be asked for."""
-    return {"key": key, "title": title, "session": length <= timedelta(hours=5),
-            "percent": max(0.0, percent), "resets": resets, "length": length, "share": None,
-            "quiet": quiet}
-
-
-def limits(vendor):
-    """(windows, plan name, as of) for the agents that let their limits be read."""
-    if vendor == "codex":
-        return codex_limits()
-    if vendor == "agy":
-        return agy_limits()
-    return [], "", None
