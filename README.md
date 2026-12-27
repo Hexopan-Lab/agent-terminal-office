@@ -1,9 +1,11 @@
-# claude-usage
+# agent-terminal-office
 
-Two terminal tools for Claude Code, drawn in pixels, each one Python file:
+Two terminal tools for your coding agents, drawn in pixels. They work with Claude Code, Codex, Antigravity (`agy`), Grok and OpenCode.
 
 - **`claude-bots`** is an office where every running session and subagent is a little person at work, so you can see who is doing what, in which project, and how hard.
 - **`claude-usage`** is a dashboard for your plan: how full your 5-hour and weekly limits are, how fast you are burning them, and where the tokens went.
+
+Each has a command per agent, and one for [all of them together](#other-agents).
 
 ![claude-bots office view, animated](docs/bots-office.gif)
 
@@ -11,10 +13,11 @@ Two terminal tools for Claude Code, drawn in pixels, each one Python file:
 
 Try both without logging in:
 
-    git clone https://github.com/Hexopan-Lab/claude-usage.git
-    cd claude-usage
+    git clone https://github.com/Hexopan-Lab/agent-terminal-office.git
+    cd agent-terminal-office
     ./claude-bots --demo     # press 1-4 to change view
     ./claude-usage --demo    # press 1-4 to change view
+    bin/agent-bots --demo    # every agent in one office
 
 ## Screenshots
 
@@ -26,6 +29,34 @@ Try both without logging in:
 | **Map**: who started whom<br>[![Map](docs/bots.png)](#2-map) | **Models**: who wrote the most<br>[![Models](docs/models.png)](#2-models) |
 | **Feed**: every tool call, live<br>[![Feed](docs/bots-feed.png)](#3-feed) | **Activity**: your day as a skyline<br>[![Activity](docs/activity.png)](#3-activity) |
 | **Stats**: a podium and prizes<br>[![Stats](docs/bots-stats.png)](#4-stats) | **Projects**: a building per project<br>[![Projects](docs/projects.png)](#4-projects) |
+
+## Other agents
+
+| Agent | Office | Limits and tokens |
+|---|---|---|
+| Claude Code | `claude-bots` | `claude-usage` |
+| Codex | `codex-bots` | `codex-usage` |
+| Antigravity | `agy-bots` | `agy-usage` |
+| Grok | `grok-bots` | `grok-usage` |
+| OpenCode | `opencode-bots` | `opencode-usage` |
+| Everything installed | `agent-bots` | `agent-usage` |
+
+They are links in `bin/` to the same two scripts, so every view and option below works for all of them. To pick a few, use `--agent codex,grok`.
+
+![agent-bots office view](docs/bots-all.png)
+
+What each agent lets the tools see:
+
+| | Sessions, tools, context | Subagents | Plan limits | Tokens |
+|---|---|---|---|---|
+| Codex | Yes | Yes | As of its last reply on this machine | Per reply |
+| Antigravity | Yes | Yes, nested too | Yes, from `agy usage`, asked every 5 minutes | Per reply |
+| Grok | Yes | Name and state only (untested) | No: use `/usage` inside Grok | Per turn |
+| OpenCode | Yes; idle ones for an hour | Yes | No | Per reply, without its own small calls such as titles |
+
+"Needs you" is only sure for Claude Code. Antigravity, Grok and questions asked by a tool should show it too, but that is untested; approval prompts in Codex and OpenCode are not detected and look like work in progress.
+
+Tested on macOS with Codex 0.178, Antigravity 1.6, Grok 1.0 and OpenCode 2.5; not yet on Linux.
 
 ## claude-bots: what is running right now
 
@@ -175,20 +206,21 @@ If these tools are useful to you, you can [sponsor their development](https://gi
 
 ## Install
 
-    git clone https://github.com/Hexopan-Lab/claude-usage.git
-    cd claude-usage
+    git clone https://github.com/Hexopan-Lab/agent-terminal-office.git
+    cd agent-terminal-office
 
-To run both from anywhere:
+To run every command from anywhere:
 
     mkdir -p ~/.local/bin
-    ln -s "$PWD/claude-usage" ~/.local/bin/claude-usage
-    ln -s "$PWD/claude-bots" ~/.local/bin/claude-bots
+    ln -s "$PWD"/bin/* ~/.local/bin/
+
+Link the files rather than copying them: both scripts need `vendors.py` next to them.
 
 Requirements:
 
 - Linux or macOS with Python 3.9+ and `rich` (`pip install rich`, or `sudo apt install python3-rich`).
 - For `claude-usage`: Claude Code signed in with a Claude subscription (not needed for `--demo`).
-- For `claude-bots`: nothing else; it needs no login.
+- For the office commands: nothing else; they need no login. On macOS they use the built-in `lsof` to see which sessions are open.
 
 ## How it works and privacy
 
@@ -204,6 +236,12 @@ Requirements:
 - Your login (`~/.claude/.credentials.json`, or the Keychain on macOS) is read and sent only to `api.anthropic.com`. It is never written or printed.
 - Token counts, charts and project names come from this machine's Claude Code logs only.
 - Limit percentages are appended to `~/.cache/claude-usage/history.jsonl` for the burn rate, trend and early-reset detection. Nothing else is stored; delete the file any time.
+
+**The other agents**
+
+- Sessions and tokens are read from the files each agent keeps under `~/.codex`, `~/.gemini/antigravity-cli`, `~/.grok` and `~/.local/share/opencode`. These are undocumented too, so an update may break an agent; the others keep working.
+- Their login files are never opened, and the office commands send nothing anywhere.
+- `agy-usage` and `agent-usage` run `agy usage`, which asks Google for your quota with Antigravity's own login.
 
 ## Troubleshooting
 

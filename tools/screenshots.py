@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Rebuild docs/*.png and the animated docs/*.gif from made-up data.
 
+Name pictures to rebuild only those: tools/screenshots.py bots-all.png
+
 Needs Google Chrome or Chromium, and ffmpeg for the animations (--stills skips them).
 """
 
@@ -18,6 +20,7 @@ from pathlib import Path
 from rich.console import Console
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))                    # both tools import vendors.py
 sys.dont_write_bytecode = True
 
 
@@ -62,12 +65,19 @@ def capture(target, draw, title, scale=2):
                        check=True, capture_output=True, timeout=90)
 
 
+ONLY = [name for name in sys.argv[1:] if not name.startswith("-")]
+
+
 def shot(name, draw, title="claude-usage"):
+    if ONLY and name not in ONLY:
+        return
     capture(ROOT / "docs" / name, draw, title)
 
 
 def film(name, draw, title, seconds=3.0, rate=12):
     """An animated GIF of what draw(console, t) returns."""
+    if ONLY and name not in ONLY:
+        return
     if not shutil.which("ffmpeg"):
         print(f"ffmpeg not found: skipping {name}")
         return
@@ -94,6 +104,12 @@ for view in bots.VIEWS:
          title="claude-bots")
 shot("bots-compact.png", lambda console: bots.Group(
     bots.render(bots.demo(7), 0.35, console.width, 18, view="map"), bots.Text(" ")), title="claude-bots")
+
+# agent-bots: everybody in one office.
+everybody = ("claude", *bots.vendors.OTHERS)
+shot("bots-all.png", lambda console: bots.Group(
+    bots.render(bots.demo(7, everybody), 0.35, console.width, tabs=True, who=everybody),
+    bots.Text(" ")), title="agent-bots")
 
 # Animations: slow to build (one browser launch per frame), skipped with --stills.
 if "--stills" not in sys.argv:

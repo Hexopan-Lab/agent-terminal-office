@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Live terminal dashboard for your Claude plan usage, in four views.
+"""Live terminal dashboard for your coding agents' plan usage, in four views.
 
-Plan percentages come from the same (undocumented) endpoint Claude Code's /usage
-uses, so it may change without notice. Token counts come from local Claude Code
+Claude's plan percentages come from the same (undocumented) endpoint Claude Code's
+/usage uses, so it may change without notice. Token counts come from the agents' local
 logs on this machine. Credentials are only read, never written or printed.
+
+Started as claude-usage it shows Claude Code; as codex-usage, agy-usage, grok-usage or
+opencode-usage (links to this file) that agent; as agent-usage all of them.
 """
 
 import argparse
@@ -18,7 +21,6 @@ import time
 import urllib.error
 import urllib.request
 import zlib
-from collections import namedtuple
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -38,6 +40,9 @@ try:
     import tty
 except ImportError:  # no single-key controls without a Unix terminal
     termios = tty = None
+
+import vendors
+from vendors import Record
 
 CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
 CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "claude-usage"
@@ -62,7 +67,7 @@ SKINS = ("#f3c9a5", "#dba177", "#a86f4a", "#7a4b31", "#f5cd4b")
 HAIRS = ("#2b2320", "#6b4027", "#b5622c", "#d9b25f", "#8d8f99", "#7d3f74")
 FAMILIES = ("fable", "opus", "sonnet", "haiku")
 
-Record = namedtuple("Record", "when model input output cache_write cache_read project session")
+ASK_AGAIN = 300   # seconds between runs of another agent's own usage command
 
 
 # ── data ────────────────────────────────────────────────────────────────────
@@ -366,6 +371,37 @@ def analyse(window, now, history):
     return a
 
 
+def demo_windows(vendor, now):
+    """Made-up limits for the agents whose limits can be read."""
+    def limit(key, title, percent, hours_left, hours):
+        return vendors.window(f"{vendor}:{key}", title, percent,
+                              now + timedelta(hours=hours_left), timedelta(hours=hours))
+    if vendor == "codex":
+        return [limit("primary", "5-hour session", 38.0, 1.6, 5), limit("secondary", "Weekly", 57.0, 61, 168)]
+    if vendor == "agy":
+        return [limit("gemini-5h", "Gemini · 5-hour", 21.0, 3.2, 5),
+                limit("gemini-weekly", "Gemini · weekly", 46.0, 80, 168)]
+    return []
+
+
+DEMO_MODELS = {"codex": ("gpt-6-luna", "gpt-6-luna-mini"),
+               "agy": ("gemini-4-neon-high", "gemini-helium-medium"),
+               "grok": ("grok-4.7",), "opencode": ("glm-5.3", "deepseek-v4.1-flash")}
+
+
+def demo_history(history, windows, now):
+    """A plausible climb to where each limit stands."""
+    steps = 60
+    for w in windows:
+        start = w["resets"] - w["length"]
+        for n in range(steps + 1):
+            t = start + (now - start) * n / steps
+            curve = (n / steps) ** (1.6 if w["session"] else 0.9)
+            history.samples.setdefault(w["key"], []).append(
+                (t.timestamp(), round(w["percent"] * max(0.0, min(1.0, curve)), 1) if n < steps
+                 else w["percent"], w["resets"].timestamp()))
+
+
 def demo_usage(now):
     """Made-up numbers for --demo and screenshots. Touches no files or network."""
     def limit(group, kind, percent, resets_in, scope=None):
@@ -406,15 +442,7 @@ def demo_usage(now):
                               1500 + (i * 31) % 4000, 40000 + (i * 977) % 90000,
                               project, f"{project}-{age.days}-{i % 3}"))
     history = History()
-    for w in limit_windows(data):
-        start = w["resets"] - w["length"]
-        steps = 60
-        for n in range(steps + 1):
-            t = start + (now - start) * n / steps
-            curve = (n / steps) ** (1.6 if w["session"] else 0.9)
-            history.samples.setdefault(w["key"], []).append(
-                (t.timestamp(), round(w["percent"] * max(0.0, min(1.0, curve)), 1) if n < steps
-                 else w["percent"], w["resets"].timestamp()))
+    demo_history(history, limit_windows(data), now)
     return data, records, history
 
 
@@ -721,7 +749,8 @@ def pace_line(w, ahead=True):
     if w["state"] == "idle":
         return Text("○ Not started · the timer begins with your next message", style=MUTED)
     if w["state"] == "reset":
-        return Text("↺ Window has reset · fetching fresh numbers…", style=WARNING)
+        return Text("↺ Window has reset · " + ("its next reply brings fresh numbers" if w.get("quiet")
+                                               else "fetching fresh numbers…"), style=WARNING)
     gap = w["gap"]
     if percent >= 100:
         line = Text("■ Limit reached", style=f"bold {CRITICAL}")
@@ -803,7 +832,7 @@ def totals_by(records, key):
 # Each view returns a list of sections in display order. The first is always
 # shown; later ones are dropped in the live view when the window is too short.
 
-def breakdown_section(data, width):
+def breakdown_section(data, width, whose="this week's"):
     rows = breakdown_rows(data)
     if not rows:
         return None
@@ -815,12 +844,23 @@ def breakdown_section(data, width):
         if row.get("percent_of_limit") is not None:
             label += f" ({number(row['percent_of_limit']):.0f}% of limit)"
         labels.append((label, color))
-    return Group(heading("Where this week's usage went", width), bar, legend(labels, width))
+    return Group(heading(f"Where {whose} usage went", width), bar, legend(labels, width))
 
 
 def limit_bars(d, width):
     """Every limit as a plain bar: for --compact and windows too small for the tanks."""
     rows = []
+    if d.height is not None and len(d.windows) * 4 - 1 > d.height - 6:   # a line each, then
+        name = max(len(w["title"]) for w in d.windows)
+        for w in d.windows:
+            color, on = status(w["percent"])[0], w["state"] in ("active", "reset")
+            rows.append(split_row(
+                Text.assemble((w["title"].ljust(name + 2), f"bold {INK}"),
+                              *([meter(w["percent"], max(6, width - name - 36), color, w["elapsed"]),
+                                 (f"{percent_text(w['percent']):>7}", f"bold {INK}")] if on else [])),
+                Text.assemble(("↺ " + duration(w["resets"] - d.now, seconds=False), MUTED))
+                if w["state"] == "active" else Text("just reset" if on else "not started", style=MUTED)))
+        return Group(*rows)
     for w in d.windows:
         color = status(w["percent"])[0]
         if rows:
@@ -965,7 +1005,9 @@ def tank_notes(d, w, room):
             if w["state"] == "idle" else [Text("No session limit is being", style=MUTED),
                                           Text("reported right now.", style=MUTED)]
     if w["state"] == "reset":
-        return [Text("↺ Window has reset", style=WARNING), Text("fetching fresh numbers…", style=MUTED)]
+        return [Text("↺ Window has reset", style=WARNING),
+                Text("updates on its next reply" if w.get("quiet") else "fetching fresh numbers…",
+                     style=MUTED)]
     notes = [Text.assemble((percent_text(w["percent"]), f"bold {INK}"), (" used · ", MUTED),
                            (percent_text(max(0, 100 - w["percent"])), f"bold {INK}"), (" left", MUTED))]
     local = (w["resets"] + timedelta(seconds=30)).astimezone()
@@ -1028,7 +1070,7 @@ def view_overview(d, width):
         read = sum(r.cache_read for r in records)
         fresh = sum(r.input + r.cache_write for r in records)
         wide = width >= 84
-        return Group(heading("Claude Code on this machine", width), cards((
+        return Group(heading(f"{d.label} on this machine", width), cards((
             ("Output today" if wide else "Out today", compact_number(sum(r.output for r in records))),
             ("Output last hour" if wide else "Out last hr",
              compact_number(sum(r.output for r in hour))),
@@ -1042,8 +1084,13 @@ def view_overview(d, width):
     if any(buckets):
         sections.append(Group(heading("Last 24 hours · output tokens", width),
                               spark(buckets, ACCENT), hour_axis(now, width)))
-    sections.append(breakdown_section(d.data, width))
-    sections.append(credits_line(d.data))
+    several = len(d.who) > 1
+    sections.append(breakdown_section(d.data, width, "Claude's" if several else "this week's"))
+    credit = credits_line(d.data)
+    sections.append(Text("Claude · ", style=MUTED) + credit if several and credit else credit)
+    sections.append(Text("\n".join(d.notes), style=MUTED) if d.notes else None)
+    if not any(s is not None for s in sections):
+        return [d.nothing("in the last week")]
     return sections
 
 
@@ -1087,12 +1134,12 @@ def crew(ranked, output, colors, width, t):
 
 def view_models(d, width):
     if not d.records:
-        return [Text("No Claude Code activity found on this machine in the last week.", style=MUTED)]
+        return [d.nothing("in the last week")]
     colors = model_colors(d.records)
     sections = []
 
     def table_for(label, length):
-        start = window_start(d.windows, length, d.now)
+        start = window_start(d.spans, length, d.now)
         totals = totals_by([r for r in d.records if r.when >= start], lambda r: r.model)
         ranked = sorted(totals.items(), key=lambda kv: -kv[1][1])
         output = sum(row[1] for row in totals.values())
@@ -1126,14 +1173,14 @@ def view_models(d, width):
         bar = stacked([(row[1], colors[model]) for model, row in ranked], width)
         return ranked, output, Group(heading(label, width, right), bar, table)
 
-    label = session_label(d.windows)
+    label = session_label(d.spans)
     ranked, output, week = d.keep("week", width, lambda: table_for("This week", WEEK))
     session = d.keep("session", width, lambda: table_for(label, SESSION))[2]
     if ranked and d.scenic:
         sections.append(Group(heading("Who wrote the most this week", width),
                               crew(ranked, output, colors, width, d.t)))
     sections += [week, session]
-    sections.append(Text("Local Claude Code logs only: chats and other devices are not counted.",
+    sections.append(Text(f"Local {d.label} logs only: chats and other devices are not counted.",
                          style=MUTED))
     return sections
 
@@ -1199,7 +1246,7 @@ def skyline(buckets, now, t, high=9):
 def view_activity(d, width):
     now, records = d.now, d.records
     if not records:
-        return [Text("No Claude Code activity found on this machine in the last week.", style=MUTED)]
+        return [d.nothing("in the last week")]
     colors = model_colors(records)
     sections = []
 
@@ -1312,10 +1359,12 @@ def town(ranked, colors, now, width, t):
 
 def view_projects(d, width):
     now = d.now
-    start = window_start(d.windows, WEEK, now)
+    start = window_start(d.spans, WEEK, now)
     colors = model_colors(d.records)
     ranked, sections = d.keep("projects", width, lambda: project_tables(
         [r for r in d.records if r.when >= start], colors, now, width))
+    if not ranked:
+        return [d.nothing("this week")]
     if ranked and d.scenic:
         sections = [Group(heading("Project town · this week", width),
                           town(ranked, colors, now, width, d.t)), *sections]
@@ -1325,7 +1374,7 @@ def view_projects(d, width):
 def project_tables(records, colors, now, width):
     """Projects by output, and the sections that list them and their heaviest sessions."""
     if not records:
-        return [], [Text("No Claude Code activity found on this machine this week.", style=MUTED)]
+        return [], []
     projects = {}
     for r in records:
         p = projects.setdefault(r.project, {"output": 0, "msgs": 0, "sessions": set(),
@@ -1396,7 +1445,11 @@ BUILDERS = {"overview": view_overview, "models": view_models,
 
 
 class Dashboard:
-    def __init__(self, interval, demo=False, compact=False, view="overview"):
+    def __init__(self, interval, demo=False, compact=False, view="overview", who=("claude",)):
+        self.who = who
+        self.label = vendors.LABELS[who[0]] if len(who) == 1 else "Coding agents"
+        self.extra = {}          # limits of the other agents: windows, plan, as of
+        self.asked = {}          # when each of them was last asked
         self.interval = interval
         self.demo = demo
         self.compact = compact
@@ -1432,22 +1485,96 @@ class Dashboard:
             self.kept[name, width] = make()
         return self.kept[name, width]
 
+    def nothing(self, when):
+        return Text(f"No {self.label} activity found on this machine {when}.", style=MUTED)
+
+    @property
+    def spans(self):
+        """Limits whose windows the token tables follow. Only Claude has one set for everything."""
+        return self.windows if self.who == ("claude",) else []
+
+    @property
+    def notes(self):
+        """How far the numbers of the other agents can be trusted."""
+        found = []
+        for name in self.who:
+            if name == "codex" and self.extra.get(name, ([],))[0] and self.extra[name][2]:
+                then = datetime.fromtimestamp(self.extra[name][2], timezone.utc)
+                found.append(f"Codex limits are from its last reply here, {ago(self.now - then)}.")
+            elif name in ("grok", "opencode") and not self.demo:
+                found.append(f"{vendors.LABELS[name]} keeps no plan limits on this machine, "
+                             "so only its tokens are shown.")
+        return found
+
+    def poll_demo(self):
+        now = datetime.now(timezone.utc)
+        self.data, mine, self.history = demo_usage(now)
+        self.records = list(mine) if "claude" in self.who else []
+        if "claude" not in self.who:
+            self.data = {}
+        for index, name in enumerate(n for n in self.who if n != "claude"):
+            models = DEMO_MODELS[name]
+            self.records += [r._replace(model=models[i % 3 % len(models)], output=r.output // (index + 1),
+                                        session=f"{name}-{r.session}")
+                             for i, r in enumerate(mine) if (i + index) % (index + 2) == 0]
+            windows = demo_windows(name, now)
+            demo_history(self.history, windows, now)
+            self.extra[name] = (windows, "", None)
+        self.plan, self.updated = "Demo data", datetime.now()
+        self.version += 1
+
+    def poll_others(self):
+        """Limits and tokens of the agents other than Claude Code: (records, problems)."""
+        records, problems = [], []
+        since = time.time() - (WEEK + timedelta(days=1)).total_seconds()
+        for name in self.who:
+            if name == "claude":
+                continue
+            due = name != "agy" or time.monotonic() - self.asked.get(name, -ASK_AGAIN) >= ASK_AGAIN
+            try:
+                if due:
+                    self.asked[name] = time.monotonic()
+                    self.extra[name] = vendors.limits(name)
+                    read = self.extra[name][2] or time.time()   # when the numbers were true
+                    self.history.add(self.extra[name][0], datetime.fromtimestamp(read, timezone.utc))
+                    self.updated = datetime.now()
+            except LookupError as error:
+                problems.append(str(error))
+            except Exception as error:
+                problems.append(f"{vendors.LABELS[name]} limits: {type(error).__name__}.")
+            try:
+                records += [r for r in vendors.records(name, since) if r.when.timestamp() >= since]
+            except Exception as error:               # its files changed: keep the others going
+                problems.append(f"{vendors.LABELS[name]} could not be read ({type(error).__name__}).")
+        if len(self.who) == 1 and self.extra.get(self.who[0], ([], ""))[1]:
+            self.plan = f"{self.extra[self.who[0]][1]} plan"
+        return records, problems
+
     def poll(self):
         wait = self.interval
         self.last_attempt = time.monotonic()
         self.next_poll = self.last_attempt + wait
         if self.demo:
-            self.data, self.records, self.history = demo_usage(datetime.now(timezone.utc))
-            self.plan, self.updated = "Demo data", datetime.now()
-            self.version += 1
+            self.poll_demo()
             return
         if self.history is None:
             self.history = History(CACHE_DIR / "history.jsonl")
+        others, problems = self.poll_others()
+        if "claude" in self.who:
+            wait = self.poll_claude(wait)
+            others += self.logs.records()
+            problems = [self.error] * bool(self.error) + problems
+        self.error = " ".join(problems) or None
+        self.records = others
+        self.version += 1
+        self.next_poll = time.monotonic() + wait
+
+    def poll_claude(self, wait):
         try:
             cred = read_credentials()
             plan = (cred.get("subscriptionType") or "").title()
             tier = (cred.get("rateLimitTier") or "").rsplit("_", 1)[-1]
-            if plan:
+            if plan and len(self.who) == 1:
                 self.plan = f"{plan} {tier} plan" if tier.endswith("x") else f"{plan} plan"
             data = fetch_usage()
             if not isinstance(data, dict):
@@ -1464,9 +1591,7 @@ class Dashboard:
             wait = max(wait, error.retry_after)
             if error.retry_after:
                 self.backoff_until = time.monotonic() + error.retry_after
-        self.records = self.logs.records()
-        self.version += 1
-        self.next_poll = time.monotonic() + wait
+        return wait
 
     @property
     def busy(self):
@@ -1486,7 +1611,7 @@ class Dashboard:
         """A window just ran out: fetch fresh numbers soon instead of waiting a full interval."""
         if self.demo or self.backing_off or time.monotonic() - self.last_attempt < 20:
             return False
-        return any(w["state"] == "reset" for w in self.windows)
+        return any(w["state"] == "reset" and not w.get("quiet") for w in self.windows)
 
     def step_view(self, step):
         self.view = VIEWS[(VIEWS.index(self.view) + step) % len(VIEWS)]
@@ -1496,7 +1621,16 @@ class Dashboard:
         full = max(50, min(console.width, 140))
         width = full - 2
         try:
-            self.windows = [analyse(w, now, self.history) for w in limit_windows(self.data)]
+            windows = limit_windows(self.data)
+        except (AttributeError, TypeError, ValueError, KeyError):
+            windows = []
+        windows = [("claude", w) for w in windows] + [
+            (name, w) for name, (found, *_) in list(self.extra.items()) for w in found]
+        if len(self.who) > 1:
+            windows = [(name, dict(w, title=f"{vendors.LABELS[name].split()[0]} · {w['title']}"))
+                       for name, w in windows]
+        try:
+            self.windows = [analyse(w, now, self.history) for _, w in windows]
         except (AttributeError, TypeError, ValueError, KeyError):
             self.windows = []
 
@@ -1505,7 +1639,7 @@ class Dashboard:
             left = max(0, int(self.next_poll - time.monotonic()))
             status_text += " · refreshing…" if self.busy else f" · next in {left}s"
         title = Text.assemble(("◆ ", f"bold {ACCENT}"))
-        word = "CLAUDE USAGE"
+        word = vendors.heading_of(self.who, "usage")
         at = (self.t * 10) % (len(word) + 24) - 2    # a highlight sweeps across the name
         for index, char in enumerate(word):
             title.append(char, style="bold " + blend("#ffe9df", ACCENT, min(1, abs(index - at) / 3)))
@@ -1620,7 +1754,10 @@ def view_name(value):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Live dashboard for your Claude plan usage.")
+    parser = argparse.ArgumentParser(description="Live dashboard for your coding agents' plan usage.")
+    parser.add_argument("--agent", metavar="NAMES",
+                        help="agents to show, separated by commas: " + ", ".join(vendors.LABELS)
+                             + ", or all (default: by the name of this command)")
     parser.add_argument("-1", "--once", action="store_true", help="print once and exit")
     parser.add_argument("-v", "--view", type=view_name, default="overview", metavar="VIEW",
                         help=f"view to open: {', '.join(VIEWS)} or 1-4 (default overview)")
@@ -1631,9 +1768,27 @@ def main():
     parser.add_argument("-c", "--compact", action="store_true",
                         help="overview with only the limit bars")
     parser.add_argument("--demo", action="store_true", help="show made-up data, no login needed")
-    parser.add_argument("--json", action="store_true", help="print the raw API response")
+    parser.add_argument("--json", action="store_true", help="print the raw API response (for other agents: their limits)")
     args = parser.parse_args()
+    try:
+        who = vendors.chosen(sys.argv[0], args.agent)
+    except ValueError as error:
+        parser.error(str(error))
 
+    if args.json and who != ("claude",):
+        now, found = datetime.now(timezone.utc), {}
+        for name in who:
+            if name == "claude":
+                continue
+            try:
+                windows = demo_windows(name, now) if args.demo else vendors.limits(name)[0]
+            except LookupError as error:
+                raise SystemExit(str(error))
+            found[name] = [{"title": w["title"], "percent": round(w["percent"], 2),
+                            "resets_at": w["resets"] and w["resets"].isoformat(),
+                            "minutes": int(w["length"].total_seconds() // 60)} for w in windows]
+        print(json.dumps(found, indent=2))
+        return
     if args.json:
         try:
             data = demo_usage(datetime.now(timezone.utc))[0] if args.demo else fetch_usage()
@@ -1644,7 +1799,7 @@ def main():
 
     console = Console()
     dashboard = Dashboard(max(30, args.interval), demo=args.demo, compact=args.compact,
-                          view=args.view)
+                          view=args.view, who=who)
     try:
         with console.status("Reading your usage…"):
             dashboard.poll()

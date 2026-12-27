@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Live terminal map of what Claude Code is running on this machine.
+"""Live terminal map of the coding agents running on this machine.
 
 Every running session is a bot; its subagents (and theirs) and the commands it
 has spawned hang off it. Everything comes from local files and the process
 table. Nothing is written or sent anywhere.
+
+Started as claude-bots it shows Claude Code; as codex-bots, agy-bots, grok-bots
+or opencode-bots (links to this file) that agent; as agent-bots all of them.
 """
 
 import argparse
@@ -35,10 +38,13 @@ try:
 except ImportError:
     termios = tty = None
 
+import vendors
+
 CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
 ACCENT, INK, MUTED, TRACK = "#d97757", "#e6e8ec", "#8a8f98", "#5a5e68"
 GOOD, WARNING, SLEEP = "#0aac23", "#fbb315", "#7d8bb5"
-MODEL_COLORS = {"fable": "#338ced", "opus": "#00a888", "sonnet": "#d28e05", "haiku": "#e24d8b"}
+MODEL_COLORS = {"fable": "#338ced", "opus": "#00a888", "sonnet": "#d28e05", "haiku": "#e24d8b",
+                "gpt": "#9887ef", "gemini": "#36a7b5", "grok": "#b9c0cc"}
 BACKDROP = "#16171b"
 TAIL = 512 * 1024
 STALE = 30 * 60   # an unfinished subagent silent this long is shown as stalled
@@ -63,6 +69,7 @@ TOOL_KINDS = {
     "WebFetch": "web", "WebSearch": "web",
     "Agent": "agent", "Task": "agent", "Workflow": "agent", "SendMessage": "agent",
 }
+SHELLS = ("sh", "bash", "zsh", "fish", "dash")
 
 
 # ── reading ─────────────────────────────────────────────────────────────────
@@ -179,12 +186,12 @@ def summarise(path):
     return info
 
 
-def add_step(steps, name):
+def add_step(steps, name, kind=None):
     """Append a tool call to a trail, folding repeats into one step with a count."""
     if steps and steps[-1][0] == name:
         steps[-1][1] += 1
     else:
-        steps.append([name, 1, TOOL_KINDS.get(name, "tool")])
+        steps.append([name, 1, kind or TOOL_KINDS.get(name, "tool")])
 
 
 def stamp(value):
@@ -255,14 +262,20 @@ def command_label(args):
     return clean(" ".join(words))
 
 
-def commands(pid, table, children, skip):
+def commands(pid, table, children, skip, vendor="claude"):
     """What each direct child of a session is running: the leaf of a shell wrapper."""
     found = []
     for child in children.get(pid, []):
         if child in skip or child == os.getpid():
             continue
         leaves, queue = [], [child]
-        wrapper = "shell-snapshots" in table[child][2]
+        program = os.path.basename(table[child][2].split(" ")[0])
+        if vendor == "claude":
+            wrapper = "shell-snapshots" in table[child][2]
+        elif program.startswith((vendor, "node_repl")):   # the agent's own helper processes
+            continue
+        else:
+            wrapper = program.lstrip("-") in SHELLS
         while queue:
             node = queue.pop()
             if node == os.getpid():  # the map does not list itself
@@ -273,6 +286,8 @@ def commands(pid, table, children, skip):
             else:
                 leaves.append(node)
         for leaf in sorted(leaves):
+            if "__grok_user_cmd" in table[leaf][2]:  # its wrapper, before the command starts
+                continue
             found.append((command_label(table[leaf][2]), table[leaf][1]))
     return found
 
@@ -326,19 +341,24 @@ def subagents(transcript, session_start, now):
     return roots
 
 
-def collect(now=None):
+FAILED = []   # agents the last scan could not read, and why
+
+
+def collect(who=("claude",), now=None):
     now = now or time.time()
     table = process_table()
     children = {}
     for pid, (parent, _, _) in table.items():
         children.setdefault(parent, []).append(pid)
+    others, FAILED[:] = vendors.sessions([name for name in who if name != "claude"], table, now)
+    pids = [s["pid"] for s in others if s["pid"]]
     records = []
-    for path in (CLAUDE_DIR / "sessions").glob("*.json"):
+    for path in (CLAUDE_DIR / "sessions").glob("*.json") if "claude" in who else ():
         record = read_json(path)
         pid = record.get("pid")
         if pid in table and same_process(pid, record.get("procStart")):
             records.append(record)
-    session_pids = {r["pid"] for r in records}
+    session_pids = {r["pid"] for r in records} | set(pids)
     skip = session_pids | own_branch(table, session_pids)
     sessions = []
     for record in sorted(records, key=lambda r: (r.get("status") == "idle", -r.get("startedAt", 0))):
@@ -364,13 +384,21 @@ def collect(now=None):
             "agents": subagents(transcript, started, now) if transcript else [],
             "commands": commands(record["pid"], table, children, skip),
         })
+    for s in sorted(others, key=lambda s: (s["status"] == "idle", s["name"])):
+        for node in [s, *flatten(s["agents"])]:
+            node["spark"] = pulse(node["beats"], now)
+        # A process that runs several sessions does not say whose command is whose.
+        s["commands"] = (commands(s["pid"], table, children, skip, s["vendor"])
+                         if pids.count(s["pid"]) == 1 else [])
+        sessions.append(s)
     return sessions
 
 
-def demo(tick=None):
+def demo(tick=None, who=("claude",)):
     """Made-up bots. The busy ones step through a scripted task as time passes."""
     tick = int(time.time() / 3) if tick is None else tick
     beat = [0, 1, 3, 2, 5, 8, 4, 6, 9, 7, 3, 5, 8, 6, 9, 7]
+    kinds = {**vendors.TOOL_KINDS, **TOOL_KINDS}
 
     def play(script, shift=0):
         """Where a looping script of tool calls (None: thinking) stands at this tick."""
@@ -378,17 +406,17 @@ def demo(tick=None):
         past = [script[(at - back) % len(script)] for back in range(len(script) - 1, -1, -1)]
         steps = []
         for call in filter(None, past):
-            add_step(steps, call[0])
+            add_step(steps, call[0], kinds[call[0]])
         name, what = [call for call in past if call][-1]
         calls = [call for call in past if call]
         events = [(time.time() - 7 * (len(calls) - index) - shift, call[0], call[1],
-                   TOOL_KINDS[call[0]]) for index, call in enumerate(calls)]
+                   kinds[call[0]]) for index, call in enumerate(calls)]
         mix = {}
         for index, call in enumerate(calls * 3):
-            mix[TOOL_KINDS[call[0]]] = mix.get(TOOL_KINDS[call[0]], 0) + 1 + index % 3
+            mix[kinds[call[0]]] = mix.get(kinds[call[0]], 0) + 1 + index % 3
         turn = (tick + shift) % BUCKETS
         size = (84000, 23000, 9000)[shift % 3] + 900 * (tick % 40)
-        return {"phase": TOOL_KINDS[script[at][0]] if script[at] else "think",
+        return {"phase": kinds[script[at][0]] if script[at] else "think",
                 "action": f"{name}: {what}", "steps": steps[-5:],
                 "spark": beat[turn:] + beat[:turn], "context": size, "events": events, "mix": mix}
 
@@ -408,7 +436,27 @@ def demo(tick=None):
                      ("Read", "src/ledger.ts"), None], 5)
     scout = play([("Grep", "charge("), ("Read", "src/api/orders.ts"),
                   ("Glob", "src/**/*.ts"), None], 8)
-    return [
+    builder = play([None, ("exec_command", "cargo test"), ("apply_patch", "src/parser.rs"),
+                    ("exec_command", "cargo clippy"), None, ("spawn_agent", "fuzz the parser")], 3)
+    fuzzer = play([("exec_command", "cargo fuzz run parse"), None, ("view_image", "coverage.png")], 6)
+    surfer = play([("search_web", "tile server licences"), None, ("read_file", "map/tiles.py"),
+                   ("edit_file", "map/tiles.py"), ("run_command", "pytest -q")], 2)
+    grokker = play([("web_fetch", "docs.python.org"), ("read_file", "etl/load.py"), None,
+                    ("search_replace", "etl/load.py")], 7)
+    opener = play([("read", "app/routes.go"), ("grep", "HandleFunc"), None,
+                   ("edit", "app/routes.go"), ("bash", "go test ./...")], 4)
+    others = {
+        "codex": [session("codex-7f3e", "busy", 41, "~/code/parser", "Speed up the parser",
+                          "gpt-6-luna", agents=[agent("Euler", "fuzz the parser", "gpt-6-luna",
+                                                      "working", 33, fuzzer)], live=builder)],
+        "agy": [session("agy-9b1c", "busy", 65, "~/code/city-map", "Add offline tiles",
+                        "gemini-4-neon-high", live=surfer)],
+        "grok": [session("grok-57fe", "busy", 12, "~/code/etl", "Stream the loader",
+                         "grok-4.7", live=grokker)],
+        "opencode": [session("opencode-HeS2", "busy", 27, "~/code/tiny-api", "Tidy the routes",
+                             "glm-5.3", live=opener)],
+    }
+    mine = [
         session("web-shop-4a", "busy", 94, "~/code/web-shop", "Rebuild the checkout flow",
                 "claude-opus-5-5", agents=[
                     agent("general-purpose", "Review payment code", "claude-sonnet-5-5",
@@ -429,6 +477,7 @@ def demo(tick=None):
         session("notes-9e", "idle", 3900, "~/notes", "Tidy meeting notes", "claude-haiku-5-5"),
         session("blog-2f", "idle", 86500, "~/code/blog", "Fix the RSS feed", "claude-sonnet-5-5"),
     ]
+    return [s for name in who for s in (mine if name == "claude" else others[name])]
 
 
 # ── sprites ─────────────────────────────────────────────────────────────────
@@ -739,10 +788,10 @@ def layout(sessions, t, width, level, keep_done):
     return body
 
 
-def banner(sessions, t, width):
+def banner(sessions, t, width, who=("claude",)):
     """The name with a highlight sweeping across it, the counts, and the clock."""
     agents = [a for s in sessions for a in flatten(s["agents"])]
-    word = "CLAUDE BOTS"
+    word = vendors.heading_of(who, "bots")
     at = (t * 10) % (len(word) + 24) - 2
     left = [(" ◆ ", f"bold {ACCENT}")] + [
         (char, "bold " + blend(ACCENT, min(1, abs(index - at) / 3), "#ffe9df"))
@@ -1566,12 +1615,14 @@ def footing(footer, width):
     return text + line((" " * gap, "")) + legend if gap > 1 else text
 
 
-def render(sessions, t, width, height=None, keep_done=600, footer="", view="office", tabs=False):
-    top = [banner(sessions, t, width)] + [tab_bar(view)] * tabs + [line(("─" * width, TRACK))]
+def render(sessions, t, width, height=None, keep_done=600, footer="", view="office", tabs=False,
+           who=("claude",)):
+    top = [banner(sessions, t, width, who)] + [tab_bar(view)] * tabs + [line(("─" * width, TRACK))]
     room = None if height is None else max(1, height - len(top) - bool(footer))
     if not sessions:
         body = portrait("nobody", "idle", None, t, lead=True)
-        body.append(line(("  No Claude Code session is running on this machine.", MUTED)))
+        names = " or ".join(vendors.LABELS[name] for name in who)
+        body.append(line((f"  No {names} session is running on this machine.", MUTED)))
     elif view in DRAW:
         body = DRAW[view](sessions, t, width, room, keep_done)
     else:
@@ -1597,7 +1648,7 @@ class Scanner(threading.Thread):
     def __init__(self, source, interval):
         super().__init__(daemon=True)
         self.source, self.interval = source, interval
-        self.sessions, self.error = source(), ""
+        self.sessions, self.error = source(), " · ".join(FAILED)
         self.now = threading.Event()
 
     def run(self):
@@ -1605,12 +1656,12 @@ class Scanner(threading.Thread):
             self.now.wait(self.interval)
             self.now.clear()
             try:
-                self.sessions, self.error = self.source(), ""
+                self.sessions, self.error = self.source(), " · ".join(FAILED)
             except Exception as error:  # keep the last good map and say why
                 self.error = clean(f"scan failed: {error}")
 
 
-def run_live(console, source, interval, keep_done, view="office"):
+def run_live(console, source, interval, keep_done, view="office", who=("claude",)):
     keys = termios is not None and sys.stdin.isatty()
     saved = termios.tcgetattr(sys.stdin) if keys else None
     show_all = keep_done is None
@@ -1629,7 +1680,7 @@ def run_live(console, source, interval, keep_done, view="office"):
                 lively = any(s["status"] != "idle" or any(a["state"] == "working"
                              for a in flatten(s["agents"])) for s in scanner.sessions)
                 frame = render(scanner.sessions, began, console.width, console.height,
-                               None if show_all else 600, footer, view, tabs=True)
+                               None if show_all else 600, footer, view, tabs=True, who=who)
                 console.file.write("\x1b[?2026h")     # draw the whole frame at once
                 live.update(frame, refresh=True)
                 console.file.write("\x1b[?2026l")
@@ -1659,7 +1710,10 @@ def run_live(console, source, interval, keep_done, view="office"):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Live map of running Claude Code bots.")
+    parser = argparse.ArgumentParser(description="Live map of running coding agents.")
+    parser.add_argument("--agent", metavar="NAMES",
+                        help="agents to show, separated by commas: " + ", ".join(vendors.LABELS)
+                             + ", or all (default: by the name of this command)")
     parser.add_argument("-1", "--once", action="store_true", help="print once and exit")
     parser.add_argument("-a", "--all", action="store_true",
                         help="keep every finished subagent (default: last 10 minutes)")
@@ -1673,12 +1727,18 @@ def main():
     view = VIEWS[int(args.view) - 1] if args.view in list(KEYS) else args.view
     if view not in VIEWS:
         parser.error("--view must be one of " + ", ".join(VIEWS) + ", or 1-4")
-    source = demo if args.demo else collect
+    try:
+        who = vendors.chosen(sys.argv[0], args.agent)
+    except ValueError as error:
+        parser.error(str(error))
+    source = (lambda: demo(who=who)) if args.demo else (lambda: collect(who))
     keep_done = None if args.all else 600
     if args.once or not console.is_terminal:
-        console.print(render(source(), 0.35, console.width, keep_done=keep_done, view=view))
+        console.print(render(source(), 0.35, console.width, keep_done=keep_done, view=view, who=who))
+        for problem in FAILED:
+            print(problem, file=sys.stderr)
     else:
-        run_live(console, source, max(0.5, args.interval), keep_done, view)
+        run_live(console, source, max(0.5, args.interval), keep_done, view, who)
 
 
 if __name__ == "__main__":
