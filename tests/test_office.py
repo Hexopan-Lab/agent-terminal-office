@@ -3,10 +3,12 @@
 import importlib.machinery
 import importlib.util
 import io
+import json
 import sys
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from rich.console import Console
 
@@ -66,6 +68,19 @@ class CodexCalls(unittest.TestCase):
         self.assertIsNotNone(story.pending)
         vendors.codex_tell(story, {**entry, "payload": {"type": "custom_tool_call_output"}})
         self.assertIsNone(story.pending)
+
+
+class OpenCodeCalls(unittest.TestCase):
+    def pending(self, state, ran=None):
+        part = {"name": "write", "state": {"status": state}, "time": {"created": 1000, "ran": ran}}
+        rows = [[("tool", 1000, json.dumps(part))], []]
+        with mock.patch.object(vendors, "query", side_effect=rows):
+            return vendors.opencode_story(Path("db"), "a", True).pending
+
+    def test_only_a_running_call_can_wait(self):
+        self.assertIsNone(self.pending("streaming"))            # a long file being written out
+        self.assertEqual(self.pending("running", 9000), 9)
+        self.assertIsNone(self.pending("completed", 9000))
 
 
 class Alerts(unittest.TestCase):

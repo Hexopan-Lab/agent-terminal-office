@@ -672,6 +672,10 @@ def opencode_story(path, ident, busy):
         if kind == "tool":
             state = as_dict(data.get("state"))
             story.call(data.get("name"), as_dict(state.get("input")), when)
+            if state.get("status") != "running":         # still being written, or over
+                story.pending = None
+            elif story.pending:
+                story.pending = (count(as_dict(data.get("time")).get("ran")) or when * 1000) / 1000
             if state.get("status") in ("completed", "error"):
                 story.turn("think")
                 story.beat(count(as_dict(data.get("time")).get("completed")) / 1000)
