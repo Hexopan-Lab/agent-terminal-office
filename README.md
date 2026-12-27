@@ -1,8 +1,8 @@
 # agent-terminal-office
 
-See all your coding agents at work, and get told when one needs you.
+Watch all your coding agents work, in a pixel-art office in your terminal.
 
-`agent-office` is a pixel-art office in your terminal. Every running Claude Code, Codex, Antigravity (`agy`), Grok or OpenCode session gets a room, and its subagents work there with it. When one of them is waiting for your permission, or finishes a long job, you get a desktop notification, so you can stop checking every terminal.
+Every running Claude Code, Codex, Antigravity (`agy`), Grok or OpenCode session gets a room, and its subagents work there with it. Leave `agent-office` open on a monitor and one look tells you who is working, how hard, and who is waiting for your answer.
 
 ![The office, animated](docs/office.gif)
 
@@ -12,16 +12,22 @@ Try it without any agent running:
     cd agent-terminal-office
     ./agent-office --demo
 
-## What it does for you
+## What you see
 
-- **Calls you.** You get a notification, with a sound on macOS, when an agent starts waiting for you, and one when it finishes after at least a minute of work. Whoever is waiting is also listed at the top, longest first.
-- **Shows everybody at once.** Five kinds of agent, one screen: who is working, on what, in which project, who is asleep.
-- **Lets you look closer.** Press `→` to pick a session and see its last tool calls, running commands and context size. The first press goes to whoever has waited longest.
-- **Fits in a status bar.** `agent-office --line` prints, for example, `1 waiting for you: api-server · 5 working · 2 sleeping`.
+- **Who needs you, and what for.** Whoever is waiting holds up a sign. The board next to it shows the command it wants to run, or the question and its options. The same is listed at the top, longest wait first: amber for a permission, blue for a question.
+- **How busy everybody is.** A meter from *easy* to *on fire*, from the tool calls of the last two minutes. Busy workers sweat, and the computer of the busiest ones burns.
+- **What they are doing.** Everybody acts out the tool in use, and a blackboard shows the latest steps where there is room for one.
+- **The details.** Press `→` to look closer at a session. The first press goes to whoever has waited longest.
 
 ![The office with every agent](docs/office.png)
 
 *The pictures use made-up data from `--demo`.*
+
+## Ten crews
+
+People, builders, robots, bots, screens, cats, dogs, pandas, penguins and frogs. By default every session gets its own kind, and its subagents are of the same kind. Press `c` to change the crew, or start with one: `agent-office --crew cats`.
+
+![The ten crews](docs/crews.png)
 
 ## Install
 
@@ -30,13 +36,19 @@ You need macOS or Linux, Python 3.9+ and `rich` (`pip install rich`, or `sudo ap
     mkdir -p ~/.local/bin
     ln -s "$PWD/agent-office" ~/.local/bin/
 
-Link it rather than copying it: it needs `vendors.py` next to it.
+Link it rather than copying it: it needs the files next to it.
+
+If you use Claude Code, connect it too:
+
+    agent-office --connect-claude       # --disconnect-claude takes it out again
+
+Claude Code does not write down what it is asking until you have answered, so without this the board can only say that it is waiting. This adds a hook to Claude Code's `settings.json` (a copy of the old file is kept beside it) that notes the command or question for the office. It never answers for you. Sessions started afterwards use it.
 
 ## Use
 
     agent-office                        # every agent that is installed
     agent-office --agent codex,grok     # only these: claude, codex, agy, grok, opencode
-    agent-office --quiet                # start with alerts off
+    agent-office --crew robots          # one crew instead of a mix
     agent-office --once                 # print the office once and exit
     agent-office --line                 # one line for a status bar
     agent-office --all                  # keep finished subagents in the room
@@ -45,15 +57,15 @@ Link it rather than copying it: it needs `vendors.py` next to it.
 | Key | Does |
 |---|---|
 | `←` `→` or `tab` | Look closer at a session; `esc` closes it |
-| `n` | Alerts on or off |
+| `c` | Next crew |
 | `a` | Show all finished subagents |
 | `q` | Quit |
 
-Alerts are sent only while the office is open. They use `osascript` on macOS and `notify-send` on Linux, or the terminal bell if there is neither.
+`--line` prints, for example, `1 waiting for you: api-server · 5 working · 2 sleeping`.
 
 ## Reading the office
 
-The session sits at the desk. Its subagents wear hard hats, walk in when they are started and go home two minutes after they finish. When agents of several makes share the office, each make has its own uniform.
+The session sits at the desk. Its subagents wear hard hats, walk in when they are started and go home two minutes after they finish. When agents of several makes share the office, each make has its own shirt or scarf colour.
 
 **What they are making is real.** Every tool call in the last 8 minutes is a brick in that worker's wall, in the colour of the tool, so a tall wall means a busy agent.
 
@@ -66,8 +78,18 @@ The session sits at the desk. Its subagents wear hard hats, walk in when they ar
 | Running a command | Runs about with a brick overhead | Types |
 | On the web | Spins a globe | Types |
 | Delegating | Shouts through a megaphone | The same |
-| Waiting for you | | Jumps and waves, and the sign pulses amber |
+| Waiting for you | | Jumps, waves and holds up a sign |
 | Finished | Cheers under confetti | |
+
+| Meter | Tool calls a minute |
+|---|---|
+| easy | under 1 |
+| steady | 1 or more, or a command is running |
+| busy | 2 or more |
+| flat out | 4 or more |
+| on fire | 8 or more |
+
+It counts tool calls, so an agent that thinks for a long time looks calm.
 
 Idle sessions sleep in the break room. In a small window the ceilings get lower, then rooms become single lines. It looks best with 24-bit colour and at least 96 columns.
 
@@ -75,7 +97,7 @@ Idle sessions sleep in the break room. In a small window the ceilings get lower,
 
 | | "Needs you" | Subagents |
 |---|---|---|
-| Claude Code | Yes, it says so itself | Yes, nested too |
+| Claude Code | Yes, it says so itself; what it asks needs `--connect-claude` | Yes, nested too |
 | Codex | Yes, worked out after about 5 seconds | Yes |
 | Antigravity | Meant to work, not yet tested | Yes, nested too |
 | Grok | Yes, it says so itself | Name and state only, not yet tested |
@@ -88,15 +110,16 @@ OpenCode's idle sessions are shown for an hour. Tested on macOS with Codex 0.178
 ## Privacy
 
 - Everything comes from local files and the process table. It needs no login, never opens the agents' login files, and sends nothing over the network.
+- The only things it writes are for `--connect-claude`: the hook in Claude Code's settings, and what Claude Code last asked in each session, in `~/.cache/agent-office`, readable only by you and removed after a day by the next request.
 - It reads `~/.claude`, `~/.codex`, `~/.gemini/antigravity-cli`, `~/.grok` and `~/.local/share/opencode`. These formats are undocumented, so an update may break one agent; the others keep working.
-- Titles, paths and commands are shown as they are, in the office and in notifications. Check your screen before you share it.
+- Titles, paths and commands are shown as they are, on the walls of the office. Check your screen before you share it.
 
 ## Development
 
     python3 -m unittest discover tests
     python3 tools/screenshots.py            # needs Chrome or Chromium, and ffmpeg for the GIF
 
-`agent-office` draws the office and reads Claude Code; `vendors.py` reads the other agents.
+`agent-office` draws the office and reads Claude Code; `vendors.py` reads the other agents; `claude_hook.py` is the hook.
 
 If it is useful to you, you can [sponsor its development](https://github.com/sponsors/abedinia).
 

@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -18,7 +19,7 @@ sys.dont_write_bytecode = True
 loader = importlib.machinery.SourceFileLoader("agent_office", str(ROOT / "agent-office"))
 office = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
 loader.exec_module(office)
-vendors = office.vendors
+vendors, hook = office.vendors, office.claude_hook
 EVERYBODY = tuple(vendors.LABELS)
 
 
@@ -83,28 +84,124 @@ class OpenCodeCalls(unittest.TestCase):
         self.assertIsNone(self.pending("completed", 9000))
 
 
-class Alerts(unittest.TestCase):
-    def test_needs_you_once(self):
-        lookout = office.Lookout([session("busy")])
-        self.assertEqual([n[0] for n in lookout.news([session("waiting")])], ["shop needs you"])
-        self.assertEqual(lookout.news([session("waiting")]), [])
+class Asking(unittest.TestCase):
+    def test_a_command(self):
+        ask = vendors.asked("Bash", {"command": "npm install", "description": "Get the packages"})
+        self.assertEqual((ask["kind"], ask["what"], ask["why"]),
+                         ("permission", "npm install", "Get the packages"))
 
-    def test_nothing_at_startup(self):
-        lookout = office.Lookout([session("waiting")])
-        self.assertEqual(lookout.news([session("waiting")]), [])
+    def test_a_question_with_options(self):
+        ask = vendors.asked("question", {"questions": [
+            {"question": "Tabs or spaces?", "options": [{"label": "Tabs"}, {"label": "Spaces"}]}]})
+        self.assertEqual((ask["kind"], ask["what"], ask["options"]),
+                         ("question", "Tabs or spaces?", ["Tabs", "Spaces"]))
 
-    def test_finished_only_after_long_work(self):
-        lookout = office.Lookout([session("busy", since=5)])
-        self.assertEqual(lookout.news([session("idle")]), [])
-        lookout = office.Lookout([session("busy", since=300)])
-        self.assertEqual([n[0] for n in lookout.news([session("idle")])], ["shop is finished"])
-        self.assertEqual(lookout.news([session("idle")]), [])
+    def test_claude(self):
+        bash = vendors.asked("Bash", {"command": "ls"})
+        ask = office.claude_ask({"waitingFor": "permission prompt"}, {"ask": bash})
+        self.assertEqual((ask["kind"], ask["what"]), ("permission", "ls"))
+        self.assertIsNone(office.claude_ask({}, {"ask": bash}))
+        ask = office.claude_ask({"waitingFor": "input needed"}, {})
+        self.assertEqual((ask["kind"], ask["what"]), ("question", ""))
 
-    def test_not_finished_while_subagents_work(self):
-        helper = {"state": "working", "children": []}
-        lookout = office.Lookout([session("busy", since=300)])
-        self.assertEqual(lookout.news([session("idle", agents=[helper])]), [])
-        self.assertEqual(len(lookout.news([session("idle")])), 1)
+    def test_codex_says_why(self):
+        story = vendors.Story()
+        vendors.codex_tell(story, {"type": "response_item", "timestamp": "2026-12-27T09:28:20Z", "payload": {
+            "type": "custom_tool_call", "name": "exec",
+            "input": 'tools.exec_command({cmd: "touch a", justification: "May I create it?"})'}})
+        self.assertEqual((story.ask["what"], story.ask["why"]), ("touch a", "May I create it?"))
+
+    def test_it_is_on_the_screen(self):
+        for width in (60, 100, 160):
+            text = draw(office.demo(7, EVERYBODY), width)
+            self.assertIn("PERMISSION", text)
+            self.assertIn("QUESTION", text)
+        self.assertIn("npm install express-rate-limit", text)
+        self.assertIn("2 Algolia", text)
+
+
+class ClaudeHook(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        notes = mock.patch.object(hook, "NOTES", self.folder / "notes")
+        notes.start()
+        self.addCleanup(notes.stop)
+
+    def test_the_request_reaches_the_board(self):
+        hook.write_note({"session_id": "abc", "tool_name": "AskUserQuestion", "tool_input": {
+            "questions": [{"question": "Tabs?", "options": [{"label": "Yes"}, {"label": "No"}]}]}})
+        now = time.time()
+        record = {"sessionId": "abc", "waitingFor": "input needed", "statusUpdatedAt": now * 1000}
+        ask = office.claude_ask(record, {})
+        self.assertEqual((ask["kind"], ask["what"], ask["options"]), ("question", "Tabs?", ["Yes", "No"]))
+        later = {**record, "statusUpdatedAt": (now + 60) * 1000}       # another wait, no note yet
+        self.assertEqual(office.claude_ask(later, {})["what"], "")
+
+    def test_contents_are_not_noted(self):
+        hook.write_note({"session_id": "../abc", "tool_name": "Write",
+                         "tool_input": {"file_path": "a.txt", "content": "secret"}})
+        files = list((self.folder / "notes").iterdir())
+        self.assertEqual([path.name for path in files], ["abc.json"])
+        self.assertNotIn("secret", files[0].read_text())
+        self.assertEqual(files[0].stat().st_mode & 0o777, 0o600)
+
+    def test_connect_and_disconnect_keep_the_rest(self):
+        settings = self.folder / "settings.json"
+        mine = {"model": "opus", "hooks": {
+            "Stop": [{"hooks": []}],
+            hook.EVENT: [{"matcher": "Bash", "hooks": [{"type": "command", "command": "say hi"}]}]}}
+        settings.write_text(json.dumps(mine))
+        hook.connect(settings)
+        hook.connect(settings)                                          # twice adds it once
+        data = json.loads(settings.read_text())
+        self.assertEqual(len(data["hooks"][hook.EVENT]), 2)
+        self.assertTrue(hook.connected(settings))
+        hook.connect(settings, on=False)
+        self.assertEqual(json.loads(settings.read_text()), mine)
+
+    def test_a_broken_settings_file_is_left_alone(self):
+        settings = self.folder / "settings.json"
+        settings.write_text("{ not json")
+        self.assertRaises(ValueError, hook.connect, settings)
+        self.assertEqual(settings.read_text(), "{ not json")
+
+
+class Effort(unittest.TestCase):
+    def level(self, calls, status="busy", **more):
+        events = [(time.time() - 100 * index / max(1, calls), "Read", "x", "read")
+                  for index in range(calls)]
+        return office.effort(session(status, events=events, **more))[0]
+
+    def test_more_calls_more_effort(self):
+        self.assertEqual([self.level(calls) for calls in (0, 2, 4, 8, 16)], [1, 2, 3, 4, 5])
+        self.assertEqual(self.level(16, "idle"), 0)
+        self.assertEqual(self.level(0, phase="run"), 2)
+
+
+class Crews(unittest.TestCase):
+    def test_drawings_have_the_right_size(self):
+        self.assertEqual(len(office.CREWS), 10)
+        for name, crew in office.CREWS.items():
+            for part, tall, wide in (("lead", 13, (8, 10)), ("hand", 9, (6, 8))):
+                self.assertEqual(len(crew[part]), tall, name)
+                self.assertEqual(len({len(row) for row in crew[part]}), 1, name)
+                self.assertIn(len(crew[part][0]), wide, name)
+                colors = office.dress(name, "x")
+                unknown = set("".join(crew[part] + crew.get("crest", ()))) - set(colors) - set(".l")
+                self.assertEqual(unknown, set(), name)
+            self.assertEqual(len(crew["face"]), 4, name)
+
+    def test_a_mix_is_mixed_and_steady(self):
+        some = [{"id": f"mix-{number}"} for number in range(10)]
+        first = office.casting(some, "mix")
+        self.assertEqual(len(set(first.values())), 10)
+        self.assertEqual(office.casting(some[3:], "mix"), {s["id"]: first[s["id"]] for s in some[3:]})
+
+    def test_every_crew_draws(self):
+        for name in ["mix", *office.CREWS]:
+            self.assertIn("web-shop", draw(office.demo(7, EVERYBODY), 120, crew=name))
 
 
 class Drawing(unittest.TestCase):
@@ -118,7 +215,8 @@ class Drawing(unittest.TestCase):
                         self.assertLessEqual(len(lines), height, (width, height, chosen))
 
     def test_who_is_waiting_comes_first(self):
-        self.assertIn("api-server  needs you", draw(office.demo(7, EVERYBODY), 120, 30).splitlines()[2])
+        line = draw(office.demo(7, EVERYBODY), 120, 30).splitlines()[2]
+        self.assertIn("PERMISSION  api-server", line)
 
     def test_walking_in_and_out(self):
         now = time.time()

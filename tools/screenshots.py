@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rebuild docs/office.png and the animated docs/office.gif from made-up data.
+"""Rebuild the pictures in docs/ from made-up data.
 
 Needs Google Chrome or Chromium, and ffmpeg for the animation (--stills skips it).
 """
@@ -50,17 +50,39 @@ def capture(target, picture, columns, scale=2):
     with tempfile.TemporaryDirectory() as tmp:
         source = Path(tmp) / "shot.svg"
         source.write_text(svg, encoding="utf-8")
-        subprocess.run([find_browser(), "--headless", "--disable-gpu", "--hide-scrollbars",
-                        f"--user-data-dir={tmp}/profile", f"--force-device-scale-factor={scale}",
-                        "--default-background-color=00000000", "--virtual-time-budget=10000",
-                        f"--window-size={width},{height}",
-                        f"--screenshot={target}", source.as_uri()],
-                       check=True, capture_output=True, timeout=90)
+        command = [find_browser(), "--headless", "--disable-gpu", "--hide-scrollbars",
+                   f"--user-data-dir={tmp}/profile", f"--force-device-scale-factor={scale}",
+                   "--default-background-color=00000000", "--virtual-time-budget=10000",
+                   f"--window-size={width},{height}", f"--screenshot={target}", source.as_uri()]
+        for last_try in (False, False, True):    # Chrome hangs now and then
+            try:
+                subprocess.run(command, check=True, capture_output=True, timeout=20)
+                break
+            except subprocess.TimeoutExpired:
+                if last_try:
+                    raise
 
 
 def picture(t, who, columns, chosen=None):
     sessions = office.demo(7 + int(t), who)      # the demo task moves on a step each second
     return office.Group(office.render(sessions, t, columns, chosen=chosen), office.Text(" "))
+
+
+def lineup():
+    """Everybody who can work here: one at the desk, one waiting, two helpers, one asleep."""
+    rows = []
+    for name in office.CREWS:
+        scene = office.Scene(74, 12)
+        office.backdrop(scene, 0, 74, 22, 24, office.ACCENT)
+        scene.put(1, 0, name, f"bold {office.INK}")
+        for index, (state, doing) in enumerate((("busy", "think"), ("waiting", None), ("idle", None))):
+            office.person(scene, 3 + index * 14, 22, f"n{index}", state, doing, 0.6, lead=True, cast=name)
+        for index, doing in enumerate(("search", "run")):
+            office.person(scene, 45 + index * 15, 22, f"k{index}", "working", doing, 0.6, cast=name)
+        rows.append(scene.rows())
+    half = len(rows) // 2                        # two columns
+    return office.Group(*(left + office.Text("  ") + right for top, low in zip(rows[:half], rows[half:])
+                          for left, right in zip(top, low)))
 
 
 def film(target, draw, columns, seconds=3.0, rate=10):
@@ -78,6 +100,7 @@ def film(target, draw, columns, seconds=3.0, rate=10):
 
 
 DOCS.mkdir(exist_ok=True)
-capture(DOCS / "office.png", picture(0.35, tuple(office.vendors.LABELS), 140, "web-shop-4a"), 140)
+capture(DOCS / "office.png", picture(0.35, tuple(office.vendors.LABELS), 150, "web-shop-4a"), 150)
+capture(DOCS / "crews.png", lineup(), 150, scale=1)
 if "--stills" not in sys.argv:                   # slow: one browser launch per frame
-    film(DOCS / "office.gif", lambda t: picture(t, ("claude", "codex"), 104), 104)
+    film(DOCS / "office.gif", lambda t: picture(t, ("claude", "codex"), 120), 120)

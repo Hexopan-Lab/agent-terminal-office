@@ -145,19 +145,38 @@ def cached(name, paths, make):
 
 # ── what a transcript says ──────────────────────────────────────────────────
 
+def asked(name, args, what="", why=""):
+    """What a tool call wants from you, in words: a question with its options, or the command."""
+    first = args.get("questions")
+    first = first[0] if isinstance(first, list) and first and isinstance(first[0], dict) else args
+    text = first.get("question")
+    if isinstance(text, str):
+        options = [option.get("label") if isinstance(option, dict) else option
+                   for option in first.get("options") or [] if option]
+        return {"kind": "question", "tool": name, "what": clean(text, 400), "why": "",
+                "options": [clean(option, 60) for option in options][:6]}
+    keys = ("command", "cmd", "CommandLine", "file_path", "filePath", "path", "target_file",
+            "url", "query", "pattern", "description")
+    what = what or next((args[key] for key in keys if args.get(key)), "")
+    if isinstance(what, list):
+        what = " ".join(map(str, what))
+    why = why or args.get("justification") or args.get("description") or ""
+    return {"kind": "permission", "tool": name, "what": clean(what, 400),
+            "why": clean(why, 200) if why != what else "", "options": []}
+
+
 class Story:
     """What an agent has been up to, gathered entry by entry from its transcript."""
 
     def __init__(self):
         self.title = self.model = self.action = self.cwd = ""
-        self.phase = self.context = self.last = self.began = self.pending = None
+        self.phase = self.context = self.last = self.began = self.pending = self.ask = None
         self.done, self.asking = True, False
-        self.beats, self.events = [], []
+        self.events = []
         self.spawned = {}
 
     def beat(self, when):
         if when:
-            self.beats.append(when)
             self.last = when
 
     def turn(self, phase, done=False):
@@ -165,7 +184,7 @@ class Story:
             self.began = self.last
         self.phase, self.done, self.asking, self.pending = phase, done, False, None
 
-    def call(self, name, args, when, what=None):
+    def call(self, name, args, when, what=None, why=""):
         name = clean(name, 60) or "tool"
         kind = TOOL_KINDS.get(name, "tool")
         if what is None:
@@ -173,6 +192,7 @@ class Story:
         if isinstance(what, list):
             what = " ".join(map(str, what))
         full, name = name, SHORT.get(name, name.rsplit("__", 1)[-1])[:16]
+        self.ask = asked(name, args, what, why)
         self.turn(kind)
         self.asking = name in ASKING
         self.pending = when if kind in PROMPT and full not in PATIENT else None
@@ -181,7 +201,7 @@ class Story:
 
     def node(self):
         return {"model": self.model, "action": self.action, "phase": self.phase,
-                "beats": self.beats[-600:], "events": self.events[-40:],
+                "events": self.events[-80:],
                 "context": self.context,
                 "pending": None if self.done else self.pending, "last": self.last}
 
@@ -287,11 +307,12 @@ def make_session(vendor, ident, story, now, pid=None, title="", cwd="", started=
     if status == "waiting" and not node["action"]:
         node["action"] = "waiting for you"
     return {**node, "vendor": vendor, "name": f"{vendor}-{clean(ident)[-4:]}", "id": ident,
-            "status": status, "quiet": max(0, now - last) if last else None,
-            "since": max(0, now - ((story.began if status == "busy" else None) or last)) if last else None,
+            "status": status, "since": max(0, now - ((story.began if status == "busy" else None) or last)) if last else None,
             "up": up if up is not None else now - started if started else None,
             "cwd": clean(cwd or story.cwd), "title": clean(title or story.title),
-            "agents": list(agents), "pid": pid}
+            "agents": list(agents), "pid": pid,
+            "ask": {**(story.ask or asked("", {})),
+                    "kind": "question" if story.asking else "permission"}}
 
 
 def walk(agents):
@@ -304,6 +325,7 @@ def walk(agents):
 
 CODEX_JS = re.compile(r"\btools\.(\w+)")
 CODEX_WHAT = re.compile(r"\b(?:cmd|command|path|query|url)\s*:\s*(\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*')")
+CODEX_WHY = re.compile(r"\bjustification\s*:\s*(\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*')")
 CODEX_FILE = re.compile(r"\*\*\* (?:Add|Update|Delete) File: (.+)")
 
 
@@ -313,14 +335,16 @@ def codex_call(story, item, when):
         text = str(item.get("input") or "")
         found = CODEX_WHAT.search(text)
         what = found.group(1)[1:-1] if found else ""
+        reason = CODEX_WHY.search(text)
+        why = reason.group(1)[1:-1] if reason else ""
         patched = CODEX_FILE.search(text)
         if patched:
             what = patched.group(1)
         if name == "exec":                           # a script that calls the real tools
             for inner in CODEX_JS.findall(text) or [name]:
-                story.call(inner, {}, when, what)
+                story.call(inner, {}, when, what, why)
         else:
-            story.call(name, {}, when, what)
+            story.call(name, {}, when, what, why)
         return
     args = as_dict(item.get("arguments")) or as_dict(item.get("action"))
     command = args.get("command")
