@@ -63,9 +63,11 @@ def capture(target, picture, columns, scale=2):
                     raise
 
 
-def picture(t, who, columns, chosen=None):
-    sessions = office.demo(7 + int(t), who)      # the demo task moves on a step each second
-    return office.Group(office.render(sessions, t, columns, chosen=chosen), office.Text(" "))
+def picture(name, t, columns=130, rows=46):
+    """A dashboard as it looks in a window of this size."""
+    sessions = office.demo(9 + int(t), ("claude", "codex", "opencode"))    # it moves on each second
+    keys = " 1-9 dashboard · ←→ look closer · c crew: own · q quit"
+    return office.render(sessions, t, columns, rows, footer=keys, view={"scroll": 0}, dashboard=name)
 
 
 def lineup():
@@ -95,12 +97,16 @@ def film(target, draw, columns, seconds=3.0, rate=10):
             capture(Path(tmp) / f"{index:03d}.png", draw(index / rate), columns, scale=1)
         subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-framerate", str(rate),
                         "-i", f"{tmp}/%03d.png", "-filter_complex",
-                        "[0:v]split[a][b];[a]palettegen=max_colors=160[p];[b][p]paletteuse=dither=none",
+                        "[0:v]scale=900:-1:flags=area,split[a][b];[a]palettegen=max_colors=96[p];"
+                        "[b][p]paletteuse=dither=none:diff_mode=rectangle",
                         str(target)], check=True, timeout=120)
 
 
 DOCS.mkdir(exist_ok=True)
-capture(DOCS / "office.png", picture(0.35, tuple(office.vendors.LABELS), 150, "web-shop-4a"), 150)
+for key, name in office.KEYS.items():
+    capture(DOCS / f"{key}-{name}.png", picture(name, 1.35), 130, scale=1)
 capture(DOCS / "crews.png", lineup(), 150, scale=1)
 if "--stills" not in sys.argv:                   # slow: one browser launch per frame
-    film(DOCS / "office.gif", lambda t: picture(t, ("claude", "codex"), 120), 120)
+    each, names = 1.5, list(office.DASHBOARDS)   # seconds on every dashboard
+    film(DOCS / "dashboards.gif", lambda t: picture(names[int(t / each + 0.001)], t, 120, 40), 120,
+         seconds=each * len(names), rate=8)

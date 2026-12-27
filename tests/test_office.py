@@ -211,12 +211,56 @@ class Drawing(unittest.TestCase):
             for height in (None, 8, 24, 50):
                 for chosen in (None, "web-shop-4a"):
                     lines = draw(everybody, width, height, chosen=chosen).splitlines()
-                    if height and height >= 24:
+                    if height:
                         self.assertLessEqual(len(lines), height, (width, height, chosen))
 
     def test_who_is_waiting_comes_first(self):
-        line = draw(office.demo(7, EVERYBODY), 120, 30).splitlines()[2]
+        line = draw(office.demo(7, EVERYBODY), 120, 30).splitlines()[3]
         self.assertIn("PERMISSION  api-server", line)
+
+    def test_nine_dashboards(self):
+        self.assertEqual("".join(office.KEYS), "123456789")
+        everybody, seen = office.demo(7, EVERYBODY), set()
+        for name in office.DASHBOARDS:
+            for width in (10, 38, 39, 46, 100, 200):
+                for height in (None, 4, 24, 60):
+                    lines = draw(everybody, width, height, dashboard=name, footer=" keys").splitlines()
+                    self.assertLessEqual(max(map(len, lines)), width, (name, width, height))
+                    if height:
+                        self.assertLessEqual(len(lines), height, (name, width, height))
+            whole = draw(everybody, 120, dashboard=name)
+            for s in everybody:                      # nobody is left out, nor what they ask
+                self.assertIn(office.folder(s), whole.split("\n\n", 1)[1], name)
+            self.assertIn("Which search should the docs use?", whole, name)
+            self.assertIn("Nobody is in", draw([], 100, dashboard=name))
+            seen.add(whole)
+        self.assertEqual(len(seen), 9)
+
+    def test_scrolling_reaches_everything(self):
+        everybody = office.demo(7, EVERYBODY)
+        for name in office.DASHBOARDS:
+            view, shown = {"scroll": 0}, ""
+            draw(everybody, 100, 24, dashboard=name, view=view)
+            self.assertGreater(view["most"], 0, name)
+            for row in [*range(0, view["most"], 10), view["most"]]:
+                view["scroll"] = row
+                text = draw(everybody, 100, 24, dashboard=name, view=view)
+                self.assertIn("PERMISSION  api-server", text)    # stays in sight at the top
+                shown += text.split("\n\n", 1)[1]
+            for s in everybody:
+                self.assertIn(office.folder(s), shown, name)
+
+    def test_choosing_scrolls_to_the_session(self):
+        everybody = office.demo(7, EVERYBODY)
+        for name in office.DASHBOARDS:
+            for s in everybody:
+                view = {"scroll": 0, "show": s["id"]}
+                text = draw(everybody, 100, 40, dashboard=name, view=view)
+                self.assertIn(office.folder(s), text.split("\n\n", 1)[1], name)
+
+    def test_keys_that_come_together(self):
+        self.assertEqual(office.KEY.findall("\x1b[A\x1bOB3\x1b[5~q\x1b"),
+                         ["\x1b[A", "\x1bOB", "3", "\x1b[5~", "q", "\x1b"])
 
     def test_walking_in_and_out(self):
         now = time.time()

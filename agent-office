@@ -728,12 +728,14 @@ class Scene:
 
     def __init__(self, width, height):
         self.width, self.height = width, height
+        self.clip = (0, width, height * 2)           # pixels are drawn between these columns
         self.px = [[None] * width for _ in range(height * 2)]
         self.text = {}
 
     def rect(self, x, y, wide, tall, color):
-        for row in range(max(0, y), min(self.height * 2, y + tall)):
-            for col in range(max(0, x), min(self.width, x + wide)):
+        first, last, floor = self.clip
+        for row in range(max(0, y), min(floor, y + tall)):
+            for col in range(max(first, x), min(last, x + wide)):
                 self.px[row][col] = color
 
     def dot(self, x, y, color):
@@ -871,16 +873,15 @@ _cast = {}
 
 
 def casting(sessions, crew):
-    """Which crew each session belongs to. In a mix everybody keeps theirs while they are here,
-    and newcomers get one that few others have."""
-    if crew != "mix":
-        return {s["id"]: crew for s in sessions}
-    names, here = list(CREWS), {s["id"] for s in sessions}
-    for ident in sorted(here - set(_cast)):
+    """Which crew each session belongs to. Out of several, everybody keeps theirs while they
+    are here, and newcomers get one that few others have."""
+    names = list(CREWS) if crew == "mix" else [crew] if isinstance(crew, str) else list(crew)
+    cast, here = _cast.setdefault(tuple(names), {}), {s["id"] for s in sessions}
+    for ident in sorted(here - set(cast)):
         start = zlib.crc32(ident.encode()) % len(names)
-        taken = [_cast[other] for other in here if other in _cast]
-        _cast[ident] = min(names[start:] + names[:start], key=taken.count)
-    return {ident: _cast[ident] for ident in here}
+        taken = [cast[other] for other in here if other in cast]
+        cast[ident] = min(names[start:] + names[:start], key=taken.count)
+    return {ident: cast[ident] for ident in here}
 
 
 def dress(cast, name, uniform=None):
@@ -917,11 +918,11 @@ def person(scene, x, ground, name, state, doing, t, lead=False, uniform=None, ca
     body = crew["lead" if lead else "hand"]
     wide, shoulder = 8 if lead else 6, 8 if lead else 6
     leg = 3 if lead else 2
-    desk = lead and work and doing not in ("think", "read", "agent")
-    run = work and not lead and doing in ("run", "search")
+    desk = lead and work and doing not in ("think", "read", "agent", "race", "stand")
+    run = work and (doing == "race" or not lead and doing in ("run", "search"))
 
     lift = 0                                         # how far off the ground
-    if state == "waiting" or work and doing in ("agent", "tool", "run", "edit"):
+    if state == "waiting" or work and doing in ("agent", "tool", "run", "edit", "race"):
         lift = round(2 * abs(math.sin(math.pi * (t / 0.55 + offset))))
     elif state == "done":
         lift = round(2 * max(0, math.sin(2 * math.pi * (t / 1.6 + offset))))
@@ -1477,57 +1478,609 @@ def seated(sessions, keep_done):
     return [s for s in ordered if s not in resting], resting
 
 
-def office(sessions, t, width, room, keep_done):
-    """A room per session, rooms of one project side by side, sleepers in the break room."""
-    awake, resting = seated(sessions, keep_done)
-    rooms = [(s, crew_of(s, keep_done)) for s in awake]
-
-    bands, used = [], 0                              # rooms that fit beside each other
-    for s, crew in rooms:
-        need = DESK + SLOT * len(crew) if crew else SOLO
-        if s["status"] == "waiting" and s.get("ask"):    # its question goes on the wall
-            need = max(need, DESK) + (38 if crew else 34)
-        need = min(width, need)
+def packed(sessions, columns, width, keep_done):
+    """Rows of sessions that fit beside each other, as (x, width, session, subagents), with
+    the columns left over shared out. columns(s, crew) is what a session needs."""
+    bands, used = [], 0
+    for s in sessions:
+        crew = crew_of(s, keep_done)
+        need = min(width, columns(s, crew))
         if bands and used + 1 + need <= width:
             bands[-1].append((s, crew, need))
             used += 1 + need
         else:
             bands.append([(s, crew, need)])
             used = need
+    placed = []
+    for band in bands:
+        spare, x, row = width - sum(need for *_, need in band) - len(band) + 1, 0, []
+        for index, (s, crew, need) in enumerate(band):
+            share = spare // (len(band) - index)
+            spare -= share
+            row.append((x, need + share, s, crew))
+            x += need + share + 1
+        placed.append(row)
+    return placed
 
-    def draw(high, beds, count=None):
-        body = []
-        for band in bands[:count]:
-            scene = Scene(width, high + 4)
-            spare = width - sum(need for *_, need in band) - len(band) + 1
-            x = 0
-            for index, (s, crew, need) in enumerate(band):
-                share = spare // (len(band) - index)
-                spare -= share
-                project_room(scene, x, need + share, s, crew, t, high)
-                x += need + share + 1
-            body += scene.rows() + [line()]
-        if beds and resting:
-            body += break_room(resting, t, width)
-        else:
-            body += [session_line(s, t) for s in resting]
+
+def in_lines(some, t, body, where):
+    for s in some:
+        where[s["id"]] = (len(body), len(body))
+        body.append(session_line(s, t))
+    return body
+
+
+def office(sessions, t, width, room, keep_done, where=None):
+    """A room per session, rooms of one project side by side, sleepers in the break room.
+    May be taller than room. where gets the first and last row of each session."""
+    where = {} if where is None else where
+    awake, resting = seated(sessions, keep_done)
+
+    def columns(s, crew):
+        need = DESK + SLOT * len(crew) if crew else SOLO
+        if s["status"] == "waiting" and s.get("ask"):    # its question goes on the wall
+            need = max(need, DESK) + (38 if crew else 34)
+        return need
+
+    if width < SOLO:                                 # too narrow for a room
+        return in_lines(awake + resting, t, [], where)
+    bands = packed(awake, columns, width, keep_done)
+    across = max(1, min(len(resting), width // 24))
+    beds_tall = 8 * math.ceil(len(resting) / across)
+    # High ceilings if they fit; then sleepers on a line each; then low ceilings. If even
+    # those do not fit there is something to scroll, so the beds can stay.
+    for high, beds in ((15, True), (15, False), (12, True), (12, False), (12, True)):
+        if room is None or len(bands) * (high + 5) + (beds_tall if beds else len(resting)) <= room:
+            break
+    body = []
+    for band in bands:
+        scene = Scene(width, high + 4)
+        for x, wide, s, crew in band:
+            where[s["id"]] = (len(body), len(body) + high + 3)
+            project_room(scene, x, wide, s, crew, t, high)
+        body += scene.rows() + [line()]
+    if not beds or not resting:
+        return in_lines(resting, t, body, where)
+    for index, s in enumerate(resting):
+        top = len(body) + index // across * 8
+        where[s["id"]] = (top, top + 7)
+    return body + break_room(resting, t, width)
+
+
+def scrolled(draw, width, room, view):
+    """The part of draw(width, where) that fits in room rows, from view["scroll"] on, with a
+    bar at the right edge. A session in view["show"] is brought into sight first."""
+    where = {}
+    body = draw(width, where)
+    view["most"] = 0
+    if room is None or len(body) <= room:
+        view["scroll"] = 0
         return body
+    where.clear()
+    body = draw(width - 1, where)                    # a column less, for the bar
+    most = view["most"] = max(0, len(body) - room)
+    top = view.get("scroll", 0)
+    first, last = where.get(view.pop("show", None), (top, top))
+    top = min(max(top, last - room + 1), first)
+    top = view["scroll"] = max(0, min(top, most))
+    size = max(1, room * room // len(body))
+    start = round(top * (room - size) / most) if most else 0
+    rows = []
+    for index, row in enumerate(body[top:top + room]):
+        row = row.copy()
+        row.truncate(width - 1, pad=True)
+        row.append("█" if start <= index < start + size else "│",
+                   style=MUTED if start <= index < start + size else TRACK)
+        rows.append(row)
+    return rows
 
-    # Full rooms; then sleepers on a line each; then low ceilings; then rooms turn into lines.
-    for high, beds in ((15, True), (15, False), (12, True), (12, False)):
-        tall = len(bands) * (high + 5) + (8 * math.ceil(len(resting) / max(1, width // 24))
-                                          if beds else len(resting))
-        if width >= SOLO and (room is None or tall <= room):
-            return draw(high, beds)
-    if width >= SOLO:
-        for count in range(len(bands) - 1, 0, -1):
-            rest = [row for band in bands[count:] for s, *_ in band
-                    for row in [session_line(s, t)]]
-            if count * 17 + len(rest) + len(resting) <= room:
-                body = draw(12, False, count)
-                split = len(body) - len(resting)
-                return body[:split] + rest + body[split:]
-    return [session_line(s, t) for s in awake + resting]
+
+# ── the other dashboards: the same sessions, somewhere else ─────────────────
+
+def tiles(sessions, t, width, keep_done, where, columns, high, draw):
+    """A scene per session, side by side, the sleepers on a line each below. draw(scene, x,
+    wide, s, crew) paints high rows of cells; the caption takes four more."""
+    where = {} if where is None else where
+    awake, resting = seated(sessions, keep_done)
+    if width < SOLO:
+        return in_lines(awake + resting, t, [], where)
+    body = []
+    def roomy(s, crew):                              # what it asks should fit in the caption
+        return max(columns(s, crew), 50 if s["status"] == "waiting" else 0)
+
+    for band in packed(awake, roomy, width, keep_done):
+        scene = Scene(width, high + 4)
+        for x, wide, s, crew in band:
+            where[s["id"]] = (len(body), len(body) + high + 3)
+            scene.clip = (x, x + wide, high * 2)
+            draw(scene, x, wide, s, crew)
+            scene.clip = (0, width, scene.height * 2)
+            caption(scene, x, high, wide, s, crew, t)
+        body += scene.rows() + [line()]
+    if resting:
+        body.append(line((" ☾ ", SLEEP), (f"{len(resting)} sleeping", f"bold {SLEEP}")))
+    return in_lines(resting, t, body, where)
+
+
+def caption(scene, x, y, wide, s, crew, t):
+    """Four rows under a scene: who, what it asks or works on, what it does, how hard."""
+    end = x + wide
+    state, color = state_text(s["status"], s["since"], t)
+    ask = s.get("ask") if s["status"] == "waiting" else None
+    if ask:
+        color = ASKS[ask["kind"]][1]
+    scene.rect(x, y * 2, wide, 2, blend(color, 0.55 if s.get("chosen") else 0.28))
+    stop = end - 1 - cell_len(state)
+    named = scene.put(x + 1, y, f"{'▶' if s.get('chosen') else '▣'} {folder(s)}", f"bold {INK}", stop - 1)
+    if stop > named:
+        scene.put(named + 2, y, vendors.LABELS[s["vendor"]], UNIFORMS[s["vendor"]], stop - 1)
+        scene.put(stop, y, state, f"bold {color}", end)
+    if ask:
+        word, _ = ASKS[ask["kind"]]
+        scene.rect(x + 1, y * 2 + 2, len(word), 2, color)
+        at = scene.put(x + 1, y + 1, word, f"bold {NIGHT}", end)
+        scene.put(at + 1, y + 1, ask["what"] or "read it in its terminal", f"bold {INK}", end)
+        more = "   ".join(f"{n} {option}" for n, option in enumerate(ask["options"], 1)) or ask["why"]
+        scene.put(x + 1, y + 2, more, color if ask["options"] else MUTED, end)
+        scene.put(x + 1, y + 3, "answer it in its terminal", MUTED, end)
+        return
+    scene.put(x + 1, y + 1, s["title"] or s["name"], MUTED, end)
+    scene.write(x + 1, y + 2, activity(s.get("phase"), s["action"]), end)
+    level, rate = effort(s)
+    parts = [*meter(level), (f"  {rate:g}/min", MUTED)] if level else []
+    helpers = sum(agent["state"] == "working" for agent, _ in crew)
+    if helpers:
+        parts.append((f"  ⇣ {helpers} helper{'s' * (helpers > 1)}", KINDS["agent"][1]))
+    scene.write(x + 1, y + 3, parts, end)
+
+
+def cast_member(scene, x, ground, s, t, doing=None, agent=None):
+    """The session itself, or one of its subagents, wherever a dashboard wants it."""
+    node = agent or s
+    state = node.get("status") or node["state"]
+    name = s["name"] if agent is None else agent.get("id") or agent["name"] or agent["type"]
+    doing = doing or (node.get("phase") if acting(state) else None)
+    top = person(scene, x, ground, name, state, doing, t, lead=agent is None,
+                 uniform=s.get("uniform"), cast=s["cast"], level=effort(node)[0])
+    if agent is None and state == "waiting":
+        kind = (s.get("ask") or {"kind": "permission"})["kind"]
+        scene.rect(x + 10, top + 2, 1, 5, "#8f6844")
+        scene.rect(x + 8, (top // 2) * 2 - 2, 5, 4, ASKS[kind][1])
+        scene.put(x + 10, top // 2 - 1 + int(t * 2) % 2, "?" if kind == "question" else "!",
+                  f"bold {NIGHT}")
+    else:
+        marker(scene, x + (9 if agent is None else 2), max(0, top // 2 + (1 if agent is None else -2)),
+               state, doing, t, name)
+    return top
+
+
+def tint(event):
+    return KINDS[event[3]][1]
+
+
+def is_night():
+    return not 6 <= datetime.now().hour < 20
+
+
+def sky(scene, x, wide, tall, colors):
+    """Bands of colour from the top down."""
+    for row in range(tall):
+        scene.rect(x, row, wide, 1, colors[row * len(colors) // tall])
+
+
+def site(sessions, t, width, room, keep_done, where=None):
+    """A tower per session, a brick for each recent tool call, under a crane."""
+    colors = (("#141a33", "#1b2342", "#263055", "#343c66") if is_night()
+              else ("#5d8fc4", "#7aa8d2", "#a3c4dd", "#e2cfae"))
+
+    def draw(scene, x, wide, s, crew):
+        ground, level = 32, effort(s)[0]
+        sky(scene, x, wide, ground, colors)
+        for col in range(0, wide, 5):                # the city behind
+            tall = 5 + zlib.crc32(f"{s['cwd']}{col}".encode()) % 11
+            scene.rect(x + col, ground - tall, 5, tall, blend(colors[0], 0.72, "#000000"))
+            for lit in range(1, tall - 1, 3):
+                if zlib.crc32(b"%d,%d" % (col, lit)) % 3:
+                    scene.dot(x + col + 1 + lit % 3, ground - tall + lit, "#d9b86a")
+        scene.rect(x, ground, wide, 4, "#6b5138")
+        for col in range(0, wide, 4):
+            scene.dot(x + col + (col // 4) % 3, ground + 1, "#83664a")
+        calls = recent(s)[-50:]
+        for index, event in enumerate(calls):
+            brick(scene, x + 15 + index % 5 * 3, ground - 2 - index // 5 * 2, tint(event))
+        height = (len(calls) + 4) // 5 * 2
+        mast = x + 33
+        for row in range(3, ground):                 # the crane
+            scene.dot(mast + row % 2, row, "#f0b429")
+        scene.rect(x + 13, 3, 25, 1, "#f0b429")
+        scene.rect(x + 36, 4, 2, 2, "#5b606c")
+        swing = math.sin(t * (0.4 + 0.35 * level) + phase(s["name"]) * 6) if level else 0
+        hook = round(x + 21 + 6 * swing)
+        drop = max(5, min(ground - height - 5, 8 + round(3 * math.cos(t * (0.3 + 0.2 * level)))))
+        scene.rect(hook, 4, 1, drop - 4, "#c9ccd4")
+        if level and calls:
+            brick(scene, hook - 1, drop, tint(calls[-1]))
+        cast_member(scene, x + 3, ground, s, t)
+        for index, (agent, _) in enumerate(crew[:max(0, (wide - 38) // 14)]):
+            left = x + 40 + index * 14
+            for number, event in enumerate(recent(agent)[-10:]):
+                brick(scene, left - 1 + number % 2 * 3, ground - 2 - number // 2 * 2, tint(event))
+            cast_member(scene, left + 6, ground, s, t, agent=agent)
+
+    return tiles(sessions, t, width, keep_done, where,
+                 lambda s, crew: 39 + 14 * len(crew), 18, draw)
+
+
+def factory(sessions, t, width, room, keep_done, where=None):
+    """A conveyor belt per session. It carries a box for each recent tool call and runs faster
+    the busier the session is; it stands still while it waits for you."""
+    def draw(scene, x, wide, s, crew):
+        ground, level = 24, effort(s)[0]
+        scene.rect(x, 0, wide, ground, "#20262b")
+        for col in range(0, wide, 12):               # steel beams
+            scene.rect(x + col, 0, 1, ground, "#2b343b")
+        scene.rect(x, 3, wide, 1, "#39464f")
+        scene.rect(x, ground, wide, 4, "#3a3f45")
+        for col in range(wide):
+            scene.dot(x + col, ground, "#e0b13a" if col // 3 % 2 else "#23272b")
+        lamp = {"waiting": ASKS[(s.get("ask") or {"kind": "permission"})["kind"]][1]}.get(
+            s["status"], HEAT[level])
+        blink = s["status"] != "waiting" or int(t * 4) % 2
+        scene.rect(x + 14, 4, 3, 2, lamp if blink else "#4a4030")
+        left, right, belt = x + 14, x + wide - 2, ground - 5
+        shown = crew[:max(0, (wide - 30) // 14)]
+        for index, (agent, _) in enumerate(shown):   # helpers stand behind the belt
+            cast_member(scene, x + 24 + index * 14, belt + 1, s, t, agent=agent)
+        scene.rect(left, belt, right - left, 2, "#15181c")
+        moved = t * (0, 2, 4, 7, 11, 16)[level]
+        for col in range(right - left):
+            if int(col - moved) % 4 == 0:
+                scene.dot(left + col, belt, "#59636e")
+        for foot in range(left + 2, right, 12):
+            scene.rect(foot, belt + 2, 2, 3, "#59636e")
+        calls = recent(s)[-max(1, (right - left) // 7):]
+        for index, event in enumerate(calls):
+            at = left + int(index * 7 + moved) % max(1, right - left - 4)
+            scene.rect(at, belt - 4, 5, 4, tint(event))
+            scene.rect(at, belt - 4, 5, 1, blend(tint(event), 0.7, "#ffffff"))
+            scene.rect(at + 2, belt - 3, 1, 3, blend(tint(event), 0.6, "#000000"))
+        for puff in range(level):                    # steam, the more the harder it works
+            rise = (t * 0.7 + puff / 5) % 1
+            scene.dot(right - 3 + round(math.sin(t * 2 + puff * 2)), int(belt - 6 - rise * 12),
+                      blend("#c9d2da", 1 - rise * 0.7, "#20262b"))
+        cast_member(scene, x + 3, ground, s, t)
+
+    return tiles(sessions, t, width, keep_done, where,
+                 lambda s, crew: max(48, 30 + 14 * len(crew)), 14, draw)
+
+
+def space(sessions, t, width, room, keep_done, where=None):
+    """A planet per session. Its tool calls circle it as moons, its subagents fly along."""
+    def draw(scene, x, wide, s, crew):
+        tall, level = 34, effort(s)[0]
+        scene.rect(x, 0, wide, tall + 2, "#0b0d1a")
+        for star in range(wide * 2 // 3):            # they drift past faster when it is busy
+            seed = zlib.crc32(b"%d" % star)
+            far = seed % 3
+            at = int((seed >> 8) % wide - t * (0.3 + level * 0.8) * (3 - far)) % wide
+            if (star + int(t * 2)) % 11:
+                scene.dot(x + at, (seed >> 20) % (tall + 2), ("#e8ecff", "#8f9ac4", "#4b5480")[far])
+        cx, cy, radius = x + 21, 21, 9
+        tone = UNIFORMS[s["vendor"]]
+        for dy in range(-radius, radius + 1):
+            half = int(math.sqrt(radius * radius - dy * dy) + 0.5)
+            for dx in range(-half, half + 1):
+                stripe = (dy * 2 + round(math.sin((dx + t * (1 + level)) / 4) * 2)) // 4 % 2
+                shade = 0.62 if stripe else 0.5
+                scene.dot(cx + dx, cy + 9 + dy, blend(tone, shade * (0.72 if dx > half // 2 else 1),
+                                                      "#0b0d1a"))
+        calls = recent(s)[-24:]
+        for index, event in enumerate(calls):        # moons on a tilted ring
+            turn = 2 * math.pi * index / max(1, len(calls)) + t * (0.1 + 0.22 * level)
+            px, py = cx + round(17 * math.cos(turn)), cy + 6 + round(5 * math.sin(turn))
+            if math.sin(turn) > -0.2 or abs(px - cx) > 11:
+                scene.rect(px, py, 2, 1, tint(event))
+        cast_member(scene, cx - 4, cy + 1, s, t, doing="stand" if level else None)
+        shown = crew[:max(0, (wide - 42) // 13)]
+        for index, (agent, _) in enumerate(shown):
+            bob = round(2 * math.sin(t * 1.4 + index * 2))
+            cast_member(scene, x + 45 + index * 13, 22 + bob + index % 2 * 6, s, t, agent=agent)
+
+    return tiles(sessions, t, width, keep_done, where,
+                 lambda s, crew: 42 + 13 * len(crew), 18, draw)
+
+
+def race(sessions, t, width, room, keep_done, where=None):
+    """Everybody on one track: ahead is who made the most tool calls in the last minutes."""
+    where = {} if where is None else where
+    awake, resting = seated(sessions, keep_done)
+    if width < SOLO:
+        return in_lines(awake + resting, t, [], where)
+    crews = {s["id"]: crew_of(s, keep_done) for s in awake}
+    score = {s["id"]: len(recent(s)) + sum(len(recent(agent)) for agent, _ in crews[s["id"]])
+             for s in awake}
+    best, body = max([1, *score.values()]), []
+    for place, s in enumerate(sorted(awake, key=lambda s: -score[s["id"]]), 1):
+        scene, level, crew = Scene(width, 12), effort(s)[0], crews[s["id"]]
+        where[s["id"]] = (len(body), len(body) + 11)
+        turf, ground = ("#2f5d3a", "#2a5435")[place % 2], 21
+        scene.rect(0, 0, width, 22, turf)
+        for col in range(width):                     # the grass and the track run past
+            moved = int(col + t * (0, 6, 10, 16, 24, 34)[level])
+            if moved % 13 == 0:
+                scene.rect(col, 2 + moved % 4, 1, 2, blend(turf, 0.75, "#ffffff"))
+        scene.clip = (0, width, 22)
+        scene.rect(0, ground - 5, width, 7, "#a65a3f")
+        for col in range(width):
+            if int(col + t * (0, 6, 10, 16, 24, 34)[level]) % 10 < 5:
+                scene.dot(col, ground, "#e9ddd2")
+        for row in range(ground - 5, ground + 1):    # the finish
+            for col in range(4):
+                scene.dot(width - 5 + col, row, "#f2f2ee" if (row + col) % 2 else "#1b1b22")
+        shown = crew[:max(0, (width - 60) // 12)]
+        back = 10 * len(shown)
+        at = back + 3 + round((width - 26 - back) * score[s["id"]] / best)
+        for index, (agent, _) in enumerate(shown):
+            cast_member(scene, at - 10 * (index + 1), ground, s, t, agent=agent,
+                        doing="race" if agent["state"] == "working" else None)
+        top = cast_member(scene, at, ground, s, t, doing="race" if level else None)
+        if place == 1 and score[s["id"]]:
+            scene.art(at + 1, max(0, top - 2), ("y.yy.y", "yyyyyy"), {"y": "#ffd34d"})
+        for puff in range(level):                    # dust behind the feet
+            scene.dot(at - 2 - puff * 2, ground - 1 - int(t * 8 + puff) % 3, "#d8b8a4")
+        ask = s.get("ask") if s["status"] == "waiting" else None
+        scene.clip = (0, width, scene.height * 2)
+        at = scene.write(1, 11, [
+            (f"{place}. ", f"bold {'#ffd34d' if place == 1 else INK}"),
+            ("▶ " if s.get("chosen") else "", f"bold {INK}"), (folder(s), f"bold {INK}"),
+            (f"  {vendors.LABELS[s['vendor']]}", UNIFORMS[s["vendor"]]),
+            (f"  {score[s['id']]} calls  ", INK)], width)
+        if ask:
+            word, color = ASKS[ask["kind"]]
+            scene.rect(at, 22, min(len(word), width - at), 2, color)
+            options = "  ".join(f"{n} {option}" for n, option in enumerate(ask["options"], 1))
+            scene.write(at, 11, [(word, f"bold {NIGHT}"), (f" {duration(s['since'])}  ", color),
+                                 (ask["what"] or "read it in its terminal", f"bold {INK}"),
+                                 ("  " + (options or ask["why"]), MUTED)], width)
+        else:
+            scene.write(at, 11, [*meter(level), ("  ", ""), *activity(s.get("phase"), s["action"])],
+                        width)
+        body += scene.rows()
+    if resting:
+        body += [line(), line((" ☾ ", SLEEP), (f"{len(resting)} in the stands, asleep", f"bold {SLEEP}"))]
+    return in_lines(resting, t, body, where)
+
+
+def garden(sessions, t, width, room, keep_done, where=None):
+    """A flower bed per session: each recent tool call is a flower, and the oldest are tall."""
+    night = is_night()
+    colors = ("#101a33", "#18284a", "#22395c") if night else ("#6fb4e6", "#93c9ec", "#bfe0ee")
+
+    def draw(scene, x, wide, s, crew):
+        ground, level = 24, effort(s)[0]
+        sky(scene, x, wide, ground, colors)
+        scene.rect(x + wide - 8, 3, 4, 4, "#f4ecc4" if night else "#ffd95e")
+        for cloud in range(2):
+            at = int(t * 0.8 + cloud * 23 + phase(s["name"]) * 40) % (wide + 8) - 8
+            for dx in range(8):
+                if 0 <= at + dx < wide and not night:
+                    scene.rect(x + at + dx, 5 + cloud * 3 + (dx in (0, 7)), 1, 2 - (dx in (0, 7)), "#f3f7fa")
+        for col in range(wide):                      # hills, then grass
+            tall = round(4 + 2 * math.sin((col + phase(s["cwd"]) * 50) / 7))
+            scene.rect(x + col, ground - tall, 1, tall, "#24503a" if night else "#79b56a")
+        scene.rect(x, ground, wide, 4, "#2f5b35" if night else "#4c8f4a")
+        shown = crew[:max(0, (wide - 46) // 12)]
+        bed = wide - 18 - 12 * len(shown)
+        scene.rect(x + 15, ground, bed, 2, "#5a402c")
+        calls = recent(s)[-(bed // 3):]
+        for index, event in enumerate(calls):
+            age = min(1, (time.time() - event[0]) / 150)
+            tall = 2 + round(age * (4 + zlib.crc32(b"%d" % index) % 6))
+            sway = round(0.8 * math.sin(t * 1.5 + index)) if tall > 5 else 0
+            at = x + 16 + index * 3
+            scene.rect(at, ground - tall, 1, tall, "#2f7d3f")
+            scene.dot(at + 1, ground - max(2, tall // 2), "#58b858")
+            if tall > 3:                             # a bloom with a bright heart
+                scene.art(at - 1 + sway, ground - tall - 2, (".c.", "cyc", ".c."),
+                          {"c": tint(event), "y": "#ffe58a"})
+            else:
+                scene.dot(at, ground - tall, tint(event))
+        for fly in range(level):                     # butterflies like a busy garden
+            turn = t * (1.1 + fly * 0.2) + fly * 1.9
+            px, py = x + 24 + round(12 * math.sin(turn)) + fly * 3, 10 + round(3 * math.cos(turn * 1.7))
+            wing = int(t * 8 + fly) % 2
+            for dx in ((-1, 1) if wing else (0,)):
+                scene.dot(px + dx, py, SHIRTS[(fly * 3 + 1) % 8])
+        cast_member(scene, x + 3, ground + 1, s, t)
+        for index, (agent, _) in enumerate(shown):
+            cast_member(scene, x + wide - 1 - 12 * (len(shown) - index) + 3, ground + 1, s, t, agent=agent)
+
+    return tiles(sessions, t, width, keep_done, where,
+                 lambda s, crew: 46 + 12 * len(crew), 14, draw)
+
+
+def ice(sessions, t, width, room, keep_done, where=None):
+    """An ice floe per session, with a fish on the pile for each recent tool call."""
+    def draw(scene, x, wide, s, crew):
+        ground, level = 22, effort(s)[0]
+        sky(scene, x, wide, 30, ("#0d1430", "#121d40", "#1a2b54", "#234066"))
+        for col in range(wide):                      # northern lights
+            glow = math.sin(col / 6 + t * 0.6) + math.sin(col / 11 - t * 0.4)
+            if glow > 0.2:
+                scene.rect(x + col, 4 - round(glow), 1, 4, blend("#4fe0a0", 0.25 + 0.15 * glow, "#121d40"))
+        for flake in range(wide // 3):
+            seed = zlib.crc32(b"%d" % flake)
+            fall = (seed % 30 + t * (2 + seed % 3)) % 30
+            scene.dot(x + int((seed >> 8) % wide + 2 * math.sin(t + flake)) % wide, int(fall), "#8fa6cf")
+        for row in range(ground + 4, 30):            # the sea
+            for col in range(wide):
+                wave = math.sin(col / 3 + t * 1.6 + row) > 0.5
+                scene.dot(x + col, row, "#3a78b0" if wave else "#235a8c")
+        floe = wide - 9
+        scene.rect(x + 1, ground, floe, 2, "#f1f7fc")
+        scene.rect(x + 2, ground + 2, floe - 3, 1, "#c3dcee")
+        scene.rect(x + 4, ground + 3, floe - 8, 1, "#8fb9d8")
+        calls = recent(s)[-20:]
+        for index, event in enumerate(calls):        # five fish to a layer
+            px, py = x + 16 + index % 5 * 4 + index // 5 % 2, ground - 2 - index // 5 * 2
+            scene.art(px, py, ("bb.b", "bbbb"), {"b": tint(event)})
+            scene.dot(px, py, blend(tint(event), 0.4, "#ffffff"))
+        shown = crew[:max(0, (wide - 48) // 12)]
+        for index, (agent, _) in enumerate(shown):
+            cast_member(scene, x + 41 + index * 12, ground, s, t, agent=agent)
+        if level:                                    # a line in the water, tugged by the busy ones
+            tip, dip = x + wide - 5, round(math.sin(t * (1 + level)) * 1.4)
+            scene.rect(x + wide - 11, ground - 6, 1, 6, "#8f6844")
+            for step_ in range(6):
+                scene.dot(x + wide - 11 + step_, ground - 6 - step_ // 2, "#8f6844")
+            scene.rect(tip, ground - 8, 1, 12 + dip, "#c9ccd4")
+            scene.rect(tip - 1, ground + 4 + dip, 3, 1, "#f2503b")
+        cast_member(scene, x + 3, ground, s, t)
+
+    return tiles(sessions, t, width, keep_done, where,
+                 lambda s, crew: 48 + 12 * len(crew), 15, draw)
+
+
+def history(node, bars):
+    """Tool calls in each slice of the last minutes, oldest first, with their latest kind."""
+    since, found = time.time() - RECENT, [[0, None] for _ in range(bars)]
+    for event in recent(node):
+        slot = min(bars - 1, int((event[0] - since) / RECENT * bars))
+        found[slot] = [found[slot][0] + 1, event[3]]
+    return found
+
+
+def control(sessions, t, width, room, keep_done, where=None):
+    """A wall of monitors: everything about each session on one screen."""
+    where = {} if where is None else where
+    awake, resting = seated(sessions, keep_done)
+    if width < 46:
+        return in_lines(awake + resting, t, [], where)
+    body = []
+    for band in packed(awake + resting, lambda s, crew: 58, width, keep_done):
+        scene = Scene(width, 12)
+        for x, wide, s, crew in band:
+            where[s["id"]] = (len(body), len(body) + 11)
+            level, rate = effort(s)
+            ask = s.get("ask") if s["status"] == "waiting" else None
+            color = ASKS[ask["kind"]][1] if ask else HEAT[level] if level else TRACK
+            glow = blend(color, 0.65 + 0.35 * math.sin(t * 5)) if ask else color
+            scene.rect(x, 0, wide, 23, "#3a404c" if not s.get("chosen") else "#8a93a3")
+            scene.rect(x + 1, 1, wide - 2, 21, "#0f141b")
+            scene.rect(x + 1, 1, 1, 21, glow)        # a light down the side
+            scene.rect(x + 2, 2, 14, 16, blend(color, 0.16, "#0f141b"))
+            if int(t * 6) % 9 < 8:                   # the picture flickers a little
+                scene.rect(x + 2, 2 + int(t * 9) % 16, 14, 1, blend(color, 0.26, "#0f141b"))
+            cast_member(scene, x + 4, 20, s, t)
+            scene.rect(x + 2, 18, 15, 4, "#0f141b")
+            left, end = x + 18, x + wide - 2
+            state, tone = state_text(s["status"], s["since"], t)
+            stop = end - cell_len(state)
+            scene.put(stop, 1, state, f"bold {glow if ask else tone}", end)
+            scene.write(left, 1, [(folder(s), f"bold {INK}"),
+                                  ("  " + vendors.LABELS[s["vendor"]], UNIFORMS[s["vendor"]])], stop - 1)
+            scene.write(left, 2, [(s["title"] or s["name"], MUTED)], end)
+            if ask:
+                word, _ = ASKS[ask["kind"]]
+                scene.rect(left, 8, len(word), 2, glow)
+                scene.put(left, 4, word, f"bold {NIGHT}", end)
+                rows = [(text, f"bold {INK}") for text in textwrap.wrap(
+                    ask["what"] or "Read it in its terminal.", max(8, end - left),
+                    break_on_hyphens=False)[:2]]
+                rows += [(f"{number} {option}", color) for number, option in enumerate(ask["options"], 1)]
+                rows += [(ask["why"], MUTED)] * bool(ask["why"])
+                for index, (text, style) in enumerate(rows[:5]):
+                    scene.put(left, 5 + index, text, style, end)
+            else:
+                scene.write(left, 3, activity(s.get("phase") if level else None, s["action"]), end)
+                for index, (count, kind) in enumerate(history(s, (end - left) // 2)):
+                    tall = min(6, count * 2)         # a chart of the last minutes
+                    scene.rect(left + index * 2, 16 - max(1, tall), 1, max(1, tall),
+                               KINDS[kind][1] if kind else "#2a313c")
+                for index, (when, name, what, kind) in enumerate((s.get("events") or [])[-2:]):
+                    glyph, hue, _ = KINDS.get(kind, KINDS["tool"])
+                    scene.write(left, 8 + index, [(f"{duration(time.time() - when).split()[0]:>4} ", TRACK),
+                                                  (f"{glyph} {name} ", hue), (what, MUTED)], end)
+            parts = [*meter(level), (f" {rate:g}/min", MUTED)] if level else []
+            for agent, _ in crew:
+                name = agent.get("id") or agent["name"] or agent["type"]
+                parts += [("  ", ""), *mini(name, agent["state"], t, s.get("uniform"), s["cast"]),
+                          (" " + agent["type"], mood(agent["state"])[0])]
+            scene.write(x + 3, 10, parts, end)
+        body += scene.rows()
+    return body
+
+
+def timeline(sessions, t, width, room, keep_done, where=None):
+    """A lane per worker for the last minutes, then every tool call as it happens."""
+    where, body = {} if where is None else where, []
+    awake, resting = seated(sessions, keep_done)
+    names = 34 if width >= 90 else 22
+    bars, now, feed = max(8, width - names - 16), time.time(), []
+    body.append(line((" " * names, ""), (f"{RECENT // 60} min ago", MUTED),
+                     (" " * max(1, bars - 12), ""), ("now", f"bold {INK}")))
+    for s in awake:
+        where[s["id"]] = (len(body), len(body) + 1)
+        workers = [(s, s["name"], folder(s), s["status"], 0)] + [
+            (agent, agent.get("id") or agent["name"] or agent["type"], agent["type"], agent["state"],
+             depth + 1) for agent, depth in crew_of(s, keep_done)]
+        for node, name, label, state, depth in workers:
+            text = line(("▶" if s.get("chosen") and not depth else " ", f"bold {INK}"), ("  " * depth, ""),
+                        *mini(name, state, t, s.get("uniform"), s["cast"]),
+                        (f" {label}", f"bold {INK}" if not depth else MUTED))
+            text.truncate(names - 1, overflow="ellipsis", pad=True)
+            text.append(" ")
+            for index, (count, kind) in enumerate(history(node, bars)):
+                here = state == "waiting" and index >= bars - max(1, round((s["since"] or 0) / RECENT * bars))
+                if here:                             # it has been waiting since then
+                    tone = ASKS[(s.get("ask") or {"kind": "permission"})["kind"]][1]
+                    text.append("▒", style=blend(tone, 0.65 + 0.35 * math.sin(t * 5)))
+                elif count:
+                    text.append("▃▅▇█"[min(3, count - 1)], style=KINDS[kind][1])
+                else:
+                    text.append("·", style=TRACK)
+            level = effort(node)[0]
+            text.append(" ")
+            for value, style in meter(level) if level else [(mood(state)[2], mood(state)[0])]:
+                text.append(value, style=style)
+            body.append(text)
+            feed += [(event, folder(s), "" if not depth else label, s) for event in node.get("events") or []]
+        body.append(line())
+    body.append(line((" what just happened", f"bold {INK}")))
+    many = 24 if room is None else max(8, room - len(body) - len(resting) - 2)
+    for (when, name, what, kind), project, helper, s in sorted(feed, key=lambda item: -item[0][0])[:many]:
+        glyph, color, _ = KINDS.get(kind, KINDS["tool"])
+        fresh = max(0.45, 1 - (now - when) / 240)    # it fades as it gets old
+        body.append(line((f" {datetime.fromtimestamp(when):%H:%M:%S}  ", MUTED),
+                         (project[:18].ljust(19), blend(UNIFORMS[s["vendor"]], fresh)),
+                         (helper[:15].ljust(16), MUTED), (f"{glyph} {name[:16].ljust(17)}", blend(color, fresh)),
+                         (what, blend(INK, fresh))))
+    if resting:
+        body += [line(), line((" ☾ ", SLEEP), (f"{len(resting)} sleeping", f"bold {SLEEP}"))]
+    return in_lines(resting, t, body, where)
+
+
+DASHBOARDS = {  # key 1 to 9: what draws it, and who works there unless you choose
+    "office": (office, "mix"), "site": (site, "builders"), "factory": (factory, "robots"),
+    "space": (space, "bots"), "race": (race, ("dogs", "cats")),
+    "garden": (garden, ("frogs", "pandas", "cats")), "ice": (ice, "penguins"),
+    "control": (control, "screens"), "timeline": (timeline, "mix"),
+}
+
+
+def tabs(dashboard, width):
+    """The dashboards and their keys; only the numbers of the others when it gets narrow."""
+    for full in (True, False):
+        text = Text(" ", no_wrap=True, overflow="crop")
+        for number, name in enumerate(DASHBOARDS, 1):
+            if name == dashboard:
+                text.append(f" {number} {name} ", style=f"bold {NIGHT} on {ACCENT}")
+            else:
+                text.append(f" {number} ", style=f"bold {INK}")
+                text.append(f"{name} " if full else "", style=MUTED)
+        if text.cell_len <= width:
+            break
+    return text
 
 
 def bell(sessions):
@@ -1570,27 +2123,36 @@ def desk_notes(s, t, width):
     return rows
 
 
-def render(sessions, t, width, height=None, keep_done=120, footer="", chosen=None, crew="mix"):
+def render(sessions, t, width, height=None, keep_done=120, footer="", chosen=None, crew="own",
+           view=None, dashboard="office"):
     mixed = len({s["vendor"] for s in sessions}) > 1
-    casts = casting(sessions, crew)
+    draw, own = DASHBOARDS[dashboard]
+    casts = casting(sessions, own if crew == "own" else crew)
     sessions = [{**s, "cast": casts[s["id"]], "chosen": s["id"] == chosen, "keep": keep_done,
                  "uniform": UNIFORMS[s["vendor"]] if mixed else None} for s in sessions]
-    top = [banner(sessions, t, width), line(("─" * width, TRACK)), *bell(sessions)]
+    view = {} if view is None else view
+    top = [banner(sessions, t, width), tabs(dashboard, width), line(("─" * width, TRACK)),
+           *bell(sessions)]
     notes = [row for s in sessions if s["chosen"] for row in desk_notes(s, t, width)]
-    room = None if height is None else max(1, height - len(top) - len(notes) - bool(footer))
+    room = None
+    if height is not None:
+        top = top[:max(1, height - 2)]
+        notes = notes[:max(0, (height - len(top)) // 2)]     # the office keeps at least half
+        room = max(1, height - len(top) - len(notes) - bool(footer))
     if sessions:
-        body = office(sessions, t, width, room, keep_done)
+        body = scrolled(lambda wide, where: draw(sessions, t, wide, room, keep_done, where),
+                        width, room, view)
     else:
         scene = Scene(min(width, SOLO), 10)
         backdrop(scene, 0, scene.width, 18, 20, SLEEP)
         workstation(scene, 14, 18, "idle", None, t)
         body = scene.rows() + [line(("  Nobody is in. Start an agent in any terminal and it "
                                      "shows up here.", MUTED))]
-    if room is not None and len(body) > room:
-        body = body[:room - 1] + [line((f"  … {len(body) - room + 1} more lines: "
-                                        "make the window taller", MUTED))]
-    if room is not None and notes:                   # keep the notes at the bottom edge
+        body = body[:room]
+    if room is not None and (notes or footer):       # keep these at the bottom edge
         body += [line()] * (room - len(body))
+    if footer and view.get("most"):
+        footer = f" ↑↓ scroll {round(100 * view['scroll'] / view['most'])}% ·" + footer
     return Group(*top, *body, *notes, *([footing(footer, width)] if footer else []))
 
 
@@ -1610,6 +2172,11 @@ def footing(footer, width):
 # ── running ─────────────────────────────────────────────────────────────────
 
 FRAME = 1 / 12
+KEYS = {str(number): name for number, name in enumerate(DASHBOARDS, 1)}
+KEY = re.compile(r"\x1b[\[O][0-9;]*[A-Za-z~]|[\s\S]")
+SCROLL = {"\x1b[A": -1, "\x1b[B": 1, "k": -1, "j": 1}
+PAGES = {"\x1b[5~": -1, "\x1b[6~": 1, " ": 1, "\x1b[H": -99, "\x1b[1~": -99, "g": -99,
+         "\x1b[F": 99, "\x1b[4~": 99, "G": 99}
 
 
 class Scanner(threading.Thread):
@@ -1631,10 +2198,10 @@ class Scanner(threading.Thread):
                 self.error = clean(f"scan failed: {error}")
 
 
-def run_live(console, source, interval, keep_done, crew):
+def run_live(console, source, interval, keep_done, crew, dashboard):
     keys = termios is not None and sys.stdin.isatty()
     saved = termios.tcgetattr(sys.stdin) if keys else None
-    show_all, chosen = keep_done is None, None
+    show_all, chosen, view = keep_done is None, None, {"scroll": 0}
     scanner = Scanner(source, interval)
     scanner.start()
     try:
@@ -1645,14 +2212,14 @@ def run_live(console, source, interval, keep_done, crew):
             while True:
                 began = time.monotonic()
                 sessions, keep = scanner.sessions, None if show_all else 120
-                footer = (f" ←→ look closer · c crew: {crew} · a all finished · q quit"
+                footer = (f" 1-9 dashboard · ←→ look closer · c crew: {crew} · q quit"
                           if keys else " ctrl-c quit")
                 if scanner.error:
                     footer = " " + scanner.error
                 lively = any(s["status"] != "idle" or any(a["state"] == "working"
                              for a in flatten(s["agents"])) for s in sessions)
                 frame = render(sessions, began, console.width, console.height, keep, footer, chosen,
-                               crew)
+                               crew, view, dashboard)
                 console.file.write("\x1b[?2026h")     # draw the whole frame at once
                 live.update(frame, refresh=True)
                 console.file.write("\x1b[?2026l")
@@ -1662,20 +2229,29 @@ def run_live(console, source, interval, keep_done, crew):
                 if not keys:
                     time.sleep(wait)
                 elif select.select([sys.stdin], [], [], wait)[0]:
-                    pressed = os.read(sys.stdin.fileno(), 32).decode(errors="ignore")
-                    if "q" in pressed:
-                        return
-                    if pressed == "\x1b":
-                        chosen = None
-                    turn = (any(key in pressed for key in ("\x1b[C", "\x1b[B", "\t"))
-                            - any(key in pressed for key in ("\x1b[D", "\x1b[A")))
-                    if turn and sessions:
-                        chosen = step(sessions, keep, chosen, turn)
-                    if "c" in pressed:
-                        names = ["mix", *CREWS]
-                        crew = names[(names.index(crew) + 1) % len(names)]
-                    if "a" in pressed:
-                        show_all = not show_all
+                    typed = os.read(sys.stdin.fileno(), 4096).decode(errors="ignore")
+                    page = max(1, console.height // 2)
+                    for key in KEY.findall(typed):
+                        key = key.replace("\x1bO", "\x1b[")     # the other way to send arrows
+                        if key == "q":
+                            return
+                        if key in SCROLL:            # a mouse wheel sends arrows as well
+                            view["scroll"] += SCROLL[key]
+                        elif key in PAGES:
+                            view["scroll"] += PAGES[key] * page
+                        elif key in ("\x1b[C", "\x1b[D", "\t") and sessions:
+                            chosen = step(sessions, keep, chosen, -1 if key == "\x1b[D" else 1)
+                            view["show"] = chosen
+                        elif key == "\x1b":
+                            chosen = None
+                        elif key in KEYS:
+                            dashboard, view = KEYS[key], {"scroll": 0, "show": chosen}
+                        elif key == "c":
+                            names = ["own", "mix", *CREWS]
+                            crew = names[(names.index(crew) + 1) % len(names)]
+                        elif key == "a":
+                            show_all = not show_all
+                        view["scroll"] = max(0, min(view["scroll"], view.get("most", 0)))
     except KeyboardInterrupt:
         pass
     finally:
@@ -1712,8 +2288,12 @@ def main():
     parser.add_argument("-1", "--once", action="store_true", help="print the office once and exit")
     parser.add_argument("--line", action="store_true",
                         help="print one line, for a status bar, and exit")
-    parser.add_argument("-c", "--crew", default="mix", choices=["mix", *CREWS],
-                        help="who works here: mix (default) or " + ", ".join(CREWS))
+    parser.add_argument("-d", "--dashboard", default="office", metavar="NAME",
+                        help="the one to open, by name or number: " + ", ".join(
+                            f"{key} {name}" for key, name in KEYS.items()))
+    parser.add_argument("-c", "--crew", default="own", metavar="NAME", choices=["own", "mix", *CREWS],
+                        help="who works there: own (what suits the dashboard, the default), mix, "
+                             + ", ".join(CREWS))
     parser.add_argument("-a", "--all", action="store_true",
                         help="keep every finished subagent (default: they leave after 2 minutes)")
     parser.add_argument("-i", "--interval", type=float, default=2,
@@ -1738,6 +2318,9 @@ def main():
         parser.error(str(error))
     if args.demo and args.agent == "all":
         who = tuple(vendors.LABELS)
+    dashboard = KEYS.get(args.dashboard, args.dashboard)
+    if dashboard not in DASHBOARDS:
+        parser.error("--dashboard must be 1 to 9 or one of " + ", ".join(DASHBOARDS))
     source = (lambda: demo(who=who)) if args.demo else (lambda: collect(who))
     keep_done = None if args.all else 120
     console = Console()
@@ -1745,9 +2328,9 @@ def main():
         print(summary(source()))
     elif args.once or not console.is_terminal:
         console.print(render(source(), 0.35, console.width, keep_done=keep_done,
-                             crew=args.crew))
+                             crew=args.crew, dashboard=dashboard))
     else:
-        run_live(console, source, max(0.5, args.interval), keep_done, args.crew)
+        run_live(console, source, max(0.5, args.interval), keep_done, args.crew, dashboard)
         return
     for problem in FAILED:
         print(problem, file=sys.stderr)
