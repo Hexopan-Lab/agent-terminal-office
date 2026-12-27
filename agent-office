@@ -1619,8 +1619,10 @@ def caption(scene, x, y, wide, s, crew, t):
         word, _ = ASKS[ask["kind"]]
         scene.rect(x + 1, y * 2 + 2, len(word), 2, color)
         at = scene.put(x + 1, y + 1, word, f"bold {NIGHT}", end)
-        scene.put(at + 1, y + 1, ask["what"] or "read it in its terminal", f"bold {INK}", end)
+        scene.put(at + 1, y + 1, ask["what"] or "see its terminal", f"bold {INK}", end)
         more = "   ".join(f"{n} {option}" for n, option in enumerate(ask["options"], 1)) or ask["why"]
+        if not ask["what"] and s["vendor"] == "claude" and not claude_hook.connected(SETTINGS):
+            more = "to see it here: agent-office --connect-claude"
         scene.put(x + 1, y + 2, more, color if ask["options"] else MUTED, end)
         scene.put(x + 1, y + 3, "answer it in its terminal", MUTED, end)
         return
@@ -2130,6 +2132,9 @@ def render(sessions, t, width, height=None, keep_done=120, footer="", chosen=Non
     casts = casting(sessions, own if crew == "own" else crew)
     sessions = [{**s, "cast": casts[s["id"]], "chosen": s["id"] == chosen, "keep": keep_done,
                  "uniform": UNIFORMS[s["vendor"]] if mixed else None} for s in sessions]
+    for s in sessions:
+        if s["status"] == "waiting" and not s.get("ask"):    # it only says that it waits
+            s["ask"] = vendors.asked("", {})
     view = {} if view is None else view
     top = [banner(sessions, t, width), tabs(dashboard, width), line(("─" * width, TRACK)),
            *bell(sessions)]

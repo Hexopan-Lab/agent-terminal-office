@@ -236,6 +236,15 @@ class Drawing(unittest.TestCase):
             seen.add(whole)
         self.assertEqual(len(seen), 9)
 
+    def test_waiting_without_saying_what_for(self):
+        shop = next(s for s in office.demo(7, ("claude",)) if s["id"] == "web-shop-4a")
+        for ask in (None, office.vendors.asked("", {})):     # right after a busy minute
+            for name in office.DASHBOARDS:
+                body = draw([{**shop, "status": "waiting", "since": 5, "ask": ask}], 120,
+                            dashboard=name).split("\n\n", 1)[1]
+                self.assertRegex(body, "PERMISSION|needs you", name)
+                self.assertNotIn("reading  ⤷", body, name)
+
     def test_scrolling_reaches_everything(self):
         everybody = office.demo(7, EVERYBODY)
         for name in office.DASHBOARDS:
